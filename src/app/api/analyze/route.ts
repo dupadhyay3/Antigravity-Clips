@@ -9,6 +9,21 @@ import { GoogleGenAI } from '@google/genai';
 const TEMP_DIR = path.join(process.cwd(), 'temp');
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Real-time Global Job Logging Helper
+// ─────────────────────────────────────────────────────────────────────────────
+function addJobLog(jobId: string, message: string) {
+  const globalLogStore = (global as any).logStore || {};
+  if (!globalLogStore[jobId]) {
+    globalLogStore[jobId] = [];
+  }
+  const timestamp = new Date().toLocaleTimeString();
+  const formatted = `[${timestamp}] ${message}`;
+  globalLogStore[jobId].push(formatted);
+  (global as any).logStore = globalLogStore; // Ensure saved back to global context
+  console.log(`[Job ${jobId}] ${message}`);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Build the gaming highlight prompt based on game mode
 // ─────────────────────────────────────────────────────────────────────────────
 function buildGamingPrompt(
@@ -49,10 +64,10 @@ Valid types: clutch, multikill, movement, funny, skill, battle, hype, other`;
 
   const gameModeContext =
     gameMode === 'battle_royale'
-      ? 'Battle Royale game (e.g. PUBG, Warzone, Fortnite, Free Fire) — listen for final circles, squad wipes, vehicle chases, and clutch last-alive moments'
+      ? 'Battle Royale game (specifically Call of Duty: Warzone, Apex Legends, PUBG) — listen for announcer voices ("squad wiped", "gulag: survive to redeploy", "fire sale is active", "loadout drop incoming"), the distinctive guitar riff / chime on a kill/down, shield cracking / armor plates break sound, squad wipes, final circles, and intense squad communication'
       : gameMode === 'casual'
-      ? 'casual / variety gaming stream — listen for funny moments, fails, unexpected events, and hype reactions'
-      : 'FPS / tactical shooter (e.g. Valorant, CS2, Apex Legends, COD) — listen for gunfights, ability usage, kill streaks, and clutch rounds';
+      ? 'casual / variety gaming stream — listen for funny moments, fails, funny reactions, and unexpected events'
+      : 'FPS / tactical shooter (e.g. Call of Duty: Warzone, Valorant, CS2, Apex) — listen for intense firefights, kill streaks, sniper headshots, slide-canceling, and clutch outplays';
 
   return `You are a WORLD-CLASS gaming highlight reel editor. Analyze this ${gameModeContext} audio and extract the ABSOLUTE BEST moments for a viral highlight reel.
 
@@ -62,24 +77,25 @@ Audio duration: ${durationMins} minutes ${durationRemSecs} seconds (${totalDurat
 🎯 PRIORITY HIGHLIGHT TYPES — SCAN ALL OF THESE:
 ════════════════════════════════════════════
 
-🔫 MULTI-KILL MOMENTS  ← HIGHEST PRIORITY
+🔫 MULTI-KILL / TEAM WIPE MOMENTS  ← HIGHEST PRIORITY
 • Double Kill — 2 rapid kills + player reacts
 • Triple Kill — 3 kills in a row, voice goes CRAZY
 • Quad Kill / 4K — player screams, teammates hype up
-• ACE / Penta Kill — entire enemy team wiped, maximum energy
-• Kill Streak — rapid consecutive kills, fast confirmation dings
+• ACE / Squad Wipe / Penta Kill — entire enemy team or squad wiped, maximum energy
+• Kill Streak — rapid consecutive kills, fast confirmation dings, guitar chime riffs
 
 🎯 CLUTCH PLAYS  ← VERY HIGH PRIORITY
 • 1v2, 1v3, 1v4 — player outnumbered and WINS
 • Last alive on team, clutching the round/match
+• Gulag fights in Warzone (winning the Gulag to redeploy)
 • Defusing bomb / planting while outnumbered
-• Comeback from near-death or impossible situations
+• Comeback from near-death or impossible situations (e.g., getting armor cracked and still winning)
 
 ⚡ CRAZY MOVEMENT & MECHANICAL SKILL
-• Bunny hop or strafe while shooting accurately
+• Bunny hop, slide-canceling, or strafe while shooting accurately
 • Quick-scope / no-scope sniper kills
 • 360-degree flick shot or off-angle kill
-• Jumping out a window mid-fight and still winning
+• Jumping out a window or off a roof mid-fight and still winning
 • Lightning-fast reaction time kills on peeking enemies
 • Knife kill, melee kill, or grenade kill during chaos
 
@@ -87,31 +103,33 @@ Audio duration: ${durationMins} minutes ${durationRemSecs} seconds (${totalDurat
 • Accidental team kill — player laughs or apologizes
 • Dying in the stupidest possible way right after a win
 • Killing through a wall or object by accident
-• Getting downed by fall damage after surviving a clutch
-• Wasting an expensive ability / ult for zero effect
+• Getting downed by fall damage or from your own parachute after surviving a clutch
+• Wasting an expensive ability / loadout / killstreak for zero effect
 • Badly aimed grenade that backfires spectacularly
 • Getting run over by a vehicle or environment kill
 • Player rage-muting or arguing with a teammate
 • Dying to the very last bullet in an enemy mag
 
 🔥 HYPE / CELEBRATION MOMENTS
-• Victory screen with player screaming or celebrating
+• Victory screen / Warzone Victory Banner with player screaming or celebrating
 • Eliminating the enemy MVP / most dangerous player
 • Winning a ranked match in a high-stress clutch
 • Player reading wild chat reactions during a hype moment
 • First blood or early dominant kills
 
 💥 INTENSE BATTLES & FIREFIGHTS
-• Sustained firefight 15-40 seconds with constant gunshots
-• Multiple enemies pushing from different angles at once
-• Rapid call-outs: "He's A, he's B, two left!"
-• Healing or reviving under intense fire
-• High-stakes round with critical commentary
+• Sustained firefight 15-40 seconds with constant gunshots and shield cracks
+• Multiple squads fighting in the same area (chaotic third-party fights)
+• Rapid call-outs: "He's armor cracked!", "He's one shot!", "Right on me, right on me!"
+• Healing, plating up, or reviving under intense fire
+• High-stakes final circle rotations with gas collapsing
 
 ════════════════════════════════════════════
 🔊 AUDIO SIGNALS TO DETECT:
 ════════════════════════════════════════════
-• Kill confirmation ding/sound → potential multi-kill
+• Kill confirmation chime / guitar riff → potential squad wipe or kill
+• Shield crack / armor plate breaking sound → high damage fight
+• Warzone announcer voice-overs (e.g., "gulag", "loadout drop", "squad wiped", "fire sale")
 • Voice pitch spikes upward → exciting moment
 • Rapid-fire speech / call-outs → intense fight
 • Genuine laughter (not forced) → funny moment
@@ -119,8 +137,7 @@ Audio duration: ${durationMins} minutes ${durationRemSecs} seconds (${totalDurat
 • Silence → sudden chaos = clutch build-up
 • Teammate voices joining in → big moment
 • Dense gunshots / rapid fire bursts → multi-kill sequence
-• Ability activation sounds at key moments
-• Chat/stream shoutouts during peak moments
+• Ability activation / killstreak (UAV, Precision Airstrike) sounds at key moments
 
 ════════════════════════════════════════════
 ⚠️  TIMESTAMP FORMAT — STRICTLY REQUIRED:
@@ -169,6 +186,7 @@ export async function POST(request: Request) {
   let tempAudioPath = '';
   let uploadedFileName = '';
   let apiKeyToUse = '';
+  let jobId = '';
 
   try {
     const {
@@ -179,15 +197,22 @@ export async function POST(request: Request) {
       padding = 1,
       maxClips = 15,
       gameMode = 'fps',
+      jobId: clientJobId,
     } = await request.json();
 
     if (!url) {
       return NextResponse.json({ error: 'YouTube URL is required' }, { status: 400 });
     }
 
+    jobId = clientJobId || Math.random().toString(36).substring(2, 9);
+    tempAudioPath = path.join(TEMP_DIR, `${jobId}_audio.mp3`);
+
+    addJobLog(jobId, `Starting analysis job for URL: ${url}`);
+
     // 1. Verify binaries are ready
     const binStatus = await getBinariesStatus();
     if (!binStatus.isReady || !binStatus.ytDlp || !binStatus.ffmpeg) {
+      addJobLog(jobId, `ERROR: Core binaries yt-dlp or ffmpeg are not configured.`);
       return NextResponse.json(
         { error: 'Binary dependencies (yt-dlp or ffmpeg) are not ready. Please call the /api/setup endpoint.' },
         { status: 500 }
@@ -197,6 +222,7 @@ export async function POST(request: Request) {
     // 2. Establish API Key
     apiKeyToUse = apiKey || process.env.GEMINI_API_KEY || '';
     if (!apiKeyToUse) {
+      addJobLog(jobId, `ERROR: Gemini API Key is missing.`);
       return NextResponse.json(
         { error: 'Gemini API Key is missing. Please provide it in the Settings panel.' },
         { status: 400 }
@@ -208,11 +234,8 @@ export async function POST(request: Request) {
       fs.mkdirSync(TEMP_DIR, { recursive: true });
     }
 
-    const jobId = Math.random().toString(36).substring(2, 9);
-    tempAudioPath = path.join(TEMP_DIR, `${jobId}_audio.mp3`);
-
     // 4. Fetch metadata
-    console.log(`[Job ${jobId}] Fetching metadata for ${url}...`);
+    addJobLog(jobId, `Fetching video metadata from YouTube...`);
     const metadataStr = await runBinary(binStatus.ytDlp, [
       '--dump-json',
       '--no-playlist',
@@ -229,10 +252,12 @@ export async function POST(request: Request) {
         : '');
     const videoChannel = metadata.uploader || metadata.channel || 'Unknown Channel';
 
-    console.log(`[Job ${jobId}] Metadata: "${videoTitle}" | ${videoDuration}s (${Math.floor(videoDuration / 60)} min)`);
+    addJobLog(jobId, `Video Title: "${videoTitle}"`);
+    addJobLog(jobId, `Video Duration: ${videoDuration} seconds (${Math.floor(videoDuration / 60)} minutes)`);
+    addJobLog(jobId, `Channel: ${videoChannel}`);
 
     // 5. Download audio track
-    console.log(`[Job ${jobId}] Downloading audio track...`);
+    addJobLog(jobId, `Downloading audio track (extracting ba[abr<=96] to save bandwidth)...`);
     await runBinary(binStatus.ytDlp, [
       '-f', 'ba[abr<=96]/ba',
       '-x',
@@ -248,10 +273,10 @@ export async function POST(request: Request) {
     }
 
     const audioSizeMB = (fs.statSync(tempAudioPath).size / 1024 / 1024).toFixed(2);
-    console.log(`[Job ${jobId}] Audio downloaded: ${audioSizeMB} MB`);
+    addJobLog(jobId, `Audio download finished. File size: ${audioSizeMB} MB`);
 
     // 6. Upload to Gemini Files API
-    console.log(`[Job ${jobId}] Uploading audio to Gemini...`);
+    addJobLog(jobId, `Uploading audio track to Google Gemini Files API...`);
     const ai = new GoogleGenAI({ apiKey: apiKeyToUse });
 
     const uploadResult = await ai.files.upload({
@@ -259,14 +284,14 @@ export async function POST(request: Request) {
       config: { mimeType: 'audio/mp3' },
     });
     uploadedFileName = uploadResult.name || '';
-    console.log(`[Job ${jobId}] Uploaded: ${uploadedFileName}`);
+    addJobLog(jobId, `File uploaded to Gemini successfully: ${uploadedFileName}`);
 
     // 7. Wait for file to become ACTIVE
-    console.log(`[Job ${jobId}] Waiting for file to become ACTIVE...`);
+    addJobLog(jobId, `Waiting for Gemini media processor to index the audio file...`);
     let fileState = await ai.files.get({ name: uploadedFileName });
     let attempts = 0;
     while (fileState.state === 'PROCESSING' && attempts < 20) {
-      console.log(`[Job ${jobId}] Still PROCESSING... attempt ${attempts + 1}/20`);
+      addJobLog(jobId, `Audio file status is PROCESSING. Waiting 2 seconds (attempt ${attempts + 1}/20)...`);
       await new Promise((r) => setTimeout(r, 2000));
       fileState = await ai.files.get({ name: uploadedFileName });
       attempts++;
@@ -275,13 +300,13 @@ export async function POST(request: Request) {
     if (fileState.state !== 'ACTIVE') {
       throw new Error(`Gemini file processing failed — state: ${fileState.state}`);
     }
-    console.log(`[Job ${jobId}] File ACTIVE ✓`);
+    addJobLog(jobId, `Audio is ACTIVE and ready for analysis.`);
 
     // 8. Build prompt and run analysis
     const clampedMaxClips = Math.max(5, Math.min(25, maxClips));
     const aiPrompt = buildGamingPrompt(videoDuration, clampedMaxClips, gameMode, prompt);
 
-    console.log(`[Job ${jobId}] Running AI analysis (maxClips=${clampedMaxClips}, gameMode=${gameMode})...`);
+    addJobLog(jobId, `Sending audio analysis request to gemini-2.5-flash (clampedMaxClips=${clampedMaxClips}, gameMode=${gameMode})...`);
     const aiResponse = await ai.models.generateContent({
       model: 'gemini-2.5-flash',
       contents: [
@@ -307,7 +332,7 @@ export async function POST(request: Request) {
     });
 
     const responseText = aiResponse.text || '[]';
-    console.log(`[Job ${jobId}] AI response received — ${responseText.length} chars`);
+    addJobLog(jobId, `Gemini analysis finished. Parsing raw response...`);
 
     // 9. Parse JSON response
     type Highlight = { start: number; end: number; title: string; reason: string; type: string };
@@ -317,7 +342,7 @@ export async function POST(request: Request) {
       const parsed = JSON.parse(responseText.trim());
       highlights = Array.isArray(parsed) ? parsed : [];
     } catch {
-      console.warn(`[Job ${jobId}] Direct JSON parse failed — trying extraction...`);
+      addJobLog(jobId, `Direct JSON parse failed. Extracting array contents using regex...`);
       const match =
         responseText.match(/```json([\s\S]*?)```/) ||
         responseText.match(/```([\s\S]*?)```/) ||
@@ -327,14 +352,14 @@ export async function POST(request: Request) {
           const raw = (match[1] ?? match[0]).trim();
           const parsed = JSON.parse(raw);
           highlights = Array.isArray(parsed) ? parsed : [];
-          console.log(`[Job ${jobId}] Extracted ${highlights.length} clips from wrapped JSON`);
+          addJobLog(jobId, `Extracted ${highlights.length} clips from markdown JSON blocks.`);
         } catch {
-          console.error(`[Job ${jobId}] JSON extraction failed. Preview: ${responseText.substring(0, 400)}`);
+          addJobLog(jobId, `Regex extraction also failed. Raw response length: ${responseText.length}`);
         }
       }
     }
 
-    console.log(`[Job ${jobId}] Raw AI clips: ${highlights.length}`);
+    addJobLog(jobId, `Successfully parsed ${highlights.length} highlights from AI.`);
 
     // 10. Auto-fix timestamp units if AI returned minutes instead of seconds
     if (highlights.length > 0) {
@@ -342,7 +367,7 @@ export async function POST(request: Request) {
       const allTiny = highlights.every((h) => h.end - h.start < 2);
 
       if (allTiny || (videoDuration > 600 && maxTs < videoDuration / 30)) {
-        console.log(`[Job ${jobId}] ⚠ Timestamp unit mismatch (maxTs=${maxTs}, vidDur=${videoDuration}). Auto-converting...`);
+        addJobLog(jobId, `WARNING: Timestamp mismatch detected (maxTs=${maxTs}s but videoDuration=${videoDuration}s). Auto-converting minutes to seconds...`);
         const scale = videoDuration / maxTs;
 
         highlights = highlights.map((h) => {
@@ -367,22 +392,51 @@ export async function POST(request: Request) {
           return { ...h, start: s, end: e };
         });
 
-        console.log(`[Job ${jobId}] Converted sample: ${highlights[0]?.start}s – ${highlights[0]?.end}s`);
+        addJobLog(jobId, `Converted timestamp sample: [${highlights[0]?.start}s – ${highlights[0]?.end}s]`);
       }
     }
 
-    // 11. Round to integers
+    // 11. Round timestamps to integers
     highlights = highlights.map((h) => ({ ...h, start: Math.round(h.start), end: Math.round(h.end) }));
 
-    // 12. Filter invalid clips
+    // Enforce MINIMUM clip duration of 25 seconds for smooth gaming context
+    const MIN_CLIP_DURATION = 25;
+    highlights = highlights.map((h) => {
+      let s = h.start;
+      let e = h.end;
+      const currentDuration = e - s;
+
+      if (currentDuration < MIN_CLIP_DURATION) {
+        const needed = MIN_CLIP_DURATION - currentDuration;
+        // Shift start back by 60% of padding, shift end forward by 40%
+        const padStart = Math.floor(needed * 0.6);
+        const padEnd = needed - padStart;
+
+        s = Math.max(0, s - padStart);
+        e = Math.min(Math.floor(videoDuration), e + padEnd);
+
+        // Re-adjust boundaries
+        if (s === 0) {
+          e = Math.min(Math.floor(videoDuration), MIN_CLIP_DURATION);
+        }
+        if (e === Math.floor(videoDuration)) {
+          s = Math.max(0, e - MIN_CLIP_DURATION);
+        }
+      }
+      return { ...h, start: s, end: e };
+    });
+
+    addJobLog(jobId, `Enforced minimum 25s highlight durations. Normalizing clip list...`);
+
+    // 12. Filter out invalid clips
     const valid = highlights.filter((h) => {
       const dur = h.end - h.start;
       if (dur < 8) {
-        console.log(`[Job ${jobId}] ✗ Too short: "${h.title}" (${h.start}–${h.end}, ${dur}s)`);
+        addJobLog(jobId, `Discarding invalid clip "${h.title}" (too short: ${dur}s)`);
         return false;
       }
       if (h.start < 0 || h.end > videoDuration + 15) {
-        console.log(`[Job ${jobId}] ✗ Out of bounds: "${h.title}" (${h.start}–${h.end})`);
+        addJobLog(jobId, `Discarding out-of-bounds clip "${h.title}" (${h.start}s-${h.end}s)`);
         return false;
       }
       return true;
@@ -397,7 +451,7 @@ export async function POST(request: Request) {
         if (clip.end - clip.start > prev.end - prev.start) {
           deduped[deduped.length - 1] = clip;
         }
-        console.log(`[Job ${jobId}] ⚠ Overlap removed: "${clip.title}"`);
+        addJobLog(jobId, `De-duplicated overlap: Keeping longer clip between "${prev.title}" and "${clip.title}"`);
       } else {
         deduped.push(clip);
       }
@@ -405,20 +459,20 @@ export async function POST(request: Request) {
 
     highlights = deduped;
 
-    console.log(`[Job ${jobId}] ✅ Final ${highlights.length} highlight clips:`);
+    addJobLog(jobId, `Analysis complete. Found ${highlights.length} premium highlights:`);
     highlights.forEach((h, i) =>
-      console.log(`  [${i + 1}] [${h.type?.toUpperCase()}] "${h.title}" @ ${h.start}s–${h.end}s (${h.end - h.start}s)`)
+      addJobLog(jobId, `  [Clip ${i + 1}] [${h.type?.toUpperCase()}] "${h.title}" (${h.start}s – ${h.end}s, dur: ${h.end - h.start}s)`)
     );
 
     // 14. Auto-merge if requested
     let videoUrl = '';
     if (autoMerge && highlights.length > 0) {
-      console.log(`[Job ${jobId}] Auto-Merge enabled — merging ${highlights.length} clips...`);
+      addJobLog(jobId, `Auto-Merge active. Handing off to keyframe-accurate FFmpeg process...`);
       videoUrl = await mergeClips(url, highlights, jobId, padding, {
         ffmpeg: binStatus.ffmpeg,
         ytDlp: binStatus.ytDlp,
       });
-      console.log(`[Job ${jobId}] Merge complete: ${videoUrl}`);
+      addJobLog(jobId, `Stitch and merge completed successfully! Merged clip URL: ${videoUrl}`);
     }
 
     return NextResponse.json({
@@ -433,6 +487,7 @@ export async function POST(request: Request) {
       videoUrl,
     });
   } catch (error: any) {
+    addJobLog(jobId, `FATAL ERROR during analysis: ${error.message || error}`);
     console.error('Analysis error:', error);
     return NextResponse.json({ error: error.message || 'Failed to analyze video' }, { status: 500 });
   } finally {
@@ -440,7 +495,7 @@ export async function POST(request: Request) {
     if (tempAudioPath && fs.existsSync(tempAudioPath)) {
       try {
         fs.unlinkSync(tempAudioPath);
-        console.log(`Cleaned up temp audio: ${tempAudioPath}`);
+        addJobLog(jobId, `Cleaned up local temporary audio file.`);
       } catch (e) {
         console.error('Failed to delete temp audio:', e);
       }
@@ -451,7 +506,7 @@ export async function POST(request: Request) {
       try {
         const ai = new GoogleGenAI({ apiKey: apiKeyToUse });
         await ai.files.delete({ name: uploadedFileName });
-        console.log(`Cleaned up Gemini file: ${uploadedFileName}`);
+        addJobLog(jobId, `Cleaned up Gemini server-side file cache.`);
       } catch (e) {
         console.error('Failed to delete Gemini file:', e);
       }

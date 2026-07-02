@@ -58,6 +58,7 @@ export default function Dashboard() {
   const [statusStep, setStatusStep] = useState<'idle' | 'fetching_meta' | 'downloading_audio' | 'uploading_gemini' | 'ai_analyzing' | 'done_analysis' | 'processing_clips' | 'merging_video' | 'completed' | 'error'>('idle');
   const [progressPercent, setProgressPercent] = useState(0);
   const [statusError, setStatusError] = useState('');
+  const [jobLogs, setJobLogs] = useState<string[]>([]);
 
   // Results State
   const [videoMeta, setVideoMeta] = useState<VideoMetadata | null>(null);
@@ -72,8 +73,51 @@ export default function Dashboard() {
   const [editStart, setEditStart] = useState(0);
   const [editEnd, setEditEnd] = useState(0);
 
-  // Interval Ref for Simulated Loader
+  // Refs for polling and log window auto-scroll
   const loadingTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const pollingIntervalRef = useRef<NodeJS.Timeout | null>(null);
+  const logTerminalEndRef = useRef<HTMLDivElement | null>(null);
+
+  // Auto-scroll log terminal when new logs arrive
+  useEffect(() => {
+    if (logTerminalEndRef.current) {
+      logTerminalEndRef.current.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [jobLogs]);
+
+  // Clean up polling timer on unmount
+  useEffect(() => {
+    return () => {
+      if (pollingIntervalRef.current) {
+        clearInterval(pollingIntervalRef.current);
+      }
+    };
+  }, []);
+
+  const startPollingLogs = (targetJobId: string) => {
+    if (pollingIntervalRef.current) {
+      clearInterval(pollingIntervalRef.current);
+    }
+    setJobLogs([]);
+    pollingIntervalRef.current = setInterval(async () => {
+      try {
+        const res = await fetch(`/api/logs?jobId=${targetJobId}`);
+        const data = await res.json();
+        if (data.logs) {
+          setJobLogs(data.logs);
+        }
+      } catch (err) {
+        console.error('Failed to poll logs:', err);
+      }
+    }, 1500);
+  };
+
+  const stopPollingLogs = () => {
+    if (pollingIntervalRef.current) {
+      clearInterval(pollingIntervalRef.current);
+      pollingIntervalRef.current = null;
+    }
+  };
 
   // 1. Initial Load: Check binaries and load API Key
   useEffect(() => {
@@ -225,7 +269,11 @@ export default function Dashboard() {
       return;
     }
 
+    const generatedJobId = Math.random().toString(36).substring(2, 9);
+    setJobId(generatedJobId);
+
     startSimulatedLoading();
+    startPollingLogs(generatedJobId);
     setStatusError('');
     setMergedVideoUrl('');
     setActivePreviewClip(null);
@@ -242,6 +290,7 @@ export default function Dashboard() {
           padding: clipPadding,
           maxClips,
           gameMode,
+          jobId: generatedJobId,
         }),
       });
 
@@ -252,6 +301,7 @@ export default function Dashboard() {
       }
 
       clearLoadingTimer();
+      stopPollingLogs();
       setVideoMeta(data.metadata);
       setJobId(data.jobId);
       
@@ -273,6 +323,7 @@ export default function Dashboard() {
 
     } catch (err: any) {
       clearLoadingTimer();
+      stopPollingLogs();
       setStatusStep('error');
       setStatusError(err.message || 'An unexpected error occurred.');
     }
@@ -286,7 +337,11 @@ export default function Dashboard() {
       return;
     }
 
+    const targetJobId = jobId || Math.random().toString(36).substring(2, 9);
+    if (!jobId) setJobId(targetJobId);
+
     setStatusStep('processing_clips');
+    startPollingLogs(targetJobId);
     setProgressPercent(15);
     setStatusError('');
 
@@ -306,7 +361,7 @@ export default function Dashboard() {
         body: JSON.stringify({
           url: youtubeUrl,
           highlights: selectedHighlights,
-          jobId,
+          jobId: targetJobId,
           padding: clipPadding
         })
       });
@@ -322,6 +377,7 @@ export default function Dashboard() {
       setProgressPercent(90);
       
       setTimeout(() => {
+        stopPollingLogs();
         setStatusStep('completed');
         setProgressPercent(100);
         setMergedVideoUrl(data.videoUrl);
@@ -329,6 +385,7 @@ export default function Dashboard() {
 
     } catch (err: any) {
       clearInterval(procTimer);
+      stopPollingLogs();
       setStatusStep('error');
       setStatusError(err.message || 'An error occurred during video generation.');
     }
@@ -653,13 +710,50 @@ export default function Dashboard() {
             </div>
 
             {/* Progress Bar */}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '8px' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.75rem', color: 'var(--text-muted)' }}>
                 <span>Progress</span>
                 <span>{progressPercent}%</span>
               </div>
               <div style={{ height: '6px', background: 'rgba(255,255,255,0.05)', borderRadius: '3px', overflow: 'hidden' }}>
                 <div style={{ height: '100%', width: `${progressPercent}%`, background: 'linear-gradient(90deg, var(--primary), var(--secondary))', transition: 'width 0.4s ease', borderRadius: '3px' }} />
+              </div>
+            </div>
+
+            {/* Live Terminal Log Viewer */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '12px' }}>
+              <p style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-muted)', margin: 0, display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <span style={{ display: 'inline-block', width: '6px', height: '6px', borderRadius: '50%', background: '#10b981', animation: 'pulse 1.5s infinite' }} />
+                Live Processing Terminal Logs
+              </p>
+              <div 
+                style={{
+                  background: '#090d16',
+                  border: '1px solid rgba(255,255,255,0.08)',
+                  borderRadius: '10px',
+                  padding: '14px',
+                  fontFamily: '"Fira Code", monospace, Courier, monospace',
+                  fontSize: '0.75rem',
+                  lineHeight: '1.4',
+                  color: '#a5f3fc',
+                  height: '160px',
+                  overflowY: 'auto',
+                  boxShadow: 'inset 0 2px 8px rgba(0,0,0,0.8)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '4px',
+                }}
+              >
+                {jobLogs.length === 0 ? (
+                  <p style={{ color: 'var(--text-muted)', margin: 0, fontStyle: 'italic' }}>Initializing job logs connection...</p>
+                ) : (
+                  jobLogs.map((log, idx) => (
+                    <div key={idx} style={{ wordBreak: 'break-all', whiteSpace: 'pre-wrap' }}>
+                      <span style={{ color: 'var(--primary)' }}>&gt;</span> {log}
+                    </div>
+                  ))
+                )}
+                <div ref={logTerminalEndRef} />
               </div>
             </div>
           </div>

@@ -5,6 +5,21 @@ import { runBinary } from '@/lib/cmd-runner';
 const TEMP_DIR = path.join(process.cwd(), 'temp');
 const PUBLIC_OUTPUT_DIR = path.join(process.cwd(), 'public', 'output');
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Real-time Logging Helper for Video Processing Phase
+// ─────────────────────────────────────────────────────────────────────────────
+function logJob(jobId: string, message: string) {
+  const globalLogStore = (global as any).logStore || {};
+  if (!globalLogStore[jobId]) {
+    globalLogStore[jobId] = [];
+  }
+  const timestamp = new Date().toLocaleTimeString();
+  const formatted = `[${timestamp}] ${message}`;
+  globalLogStore[jobId].push(formatted);
+  (global as any).logStore = globalLogStore;
+  console.log(`[Process ${jobId}] ${message}`);
+}
+
 export async function mergeClips(
   url: string,
   highlights: Array<{ start: number; end: number; title: string }>,
@@ -25,7 +40,7 @@ export async function mergeClips(
       fs.mkdirSync(PUBLIC_OUTPUT_DIR, { recursive: true });
     }
 
-    console.log(`[Process ${jobId}] Downloading full video in 480p to bypass YouTube throttling...`);
+    logJob(jobId, `Downloading full video in 480p format...`);
     
     // Download full video once (efficiently and bypassing throttling)
     await runBinary(binStatus.ytDlp, [
@@ -40,7 +55,8 @@ export async function mergeClips(
       throw new Error(`Failed to download full source video for highlights compilation`);
     }
 
-    console.log(`[Process ${jobId}] Source video downloaded. Size: ${(fs.statSync(fullVideoPath).size / 1024 / 1024).toFixed(2)} MB. Extracting clips locally...`);
+    const fileSizeMB = (fs.statSync(fullVideoPath).size / 1024 / 1024).toFixed(2);
+    logJob(jobId, `Source video downloaded successfully (${fileSizeMB} MB). Extracting clips with keyframe-accurate re-encoding...`);
 
     // Extract segments locally (instantaneous and safe from throttling)
     for (let index = 0; index < highlights.length; index++) {
@@ -53,15 +69,19 @@ export async function mergeClips(
       const clipPath = path.join(TEMP_DIR, clipFilename);
       localClipFiles.push(clipPath);
 
-      console.log(`[Process ${jobId}] Extracting segment ${index + 1}: ${rawStart.toFixed(2)}s (duration ${duration.toFixed(2)}s)`);
+      logJob(jobId, `Clipping segment ${index + 1}/${highlights.length}: "${highlight.title}" (${rawStart.toFixed(2)}s to ${rawEnd.toFixed(2)}s)`);
 
-      // ffmpeg -y -ss START -t DURATION -i fullVideoPath -c copy clipPath
+      // Re-encode video using libx264 veryfast and AAC audio for frame-accurate seek cuts
       await runBinary(binStatus.ffmpeg, [
         '-y',
         '-ss', rawStart.toFixed(2),
         '-t', duration.toFixed(2),
         '-i', fullVideoPath,
-        '-c', 'copy',
+        '-c:v', 'libx264',
+        '-crf', '22',
+        '-preset', 'veryfast',
+        '-c:a', 'aac',
+        '-b:a', '128k',
         clipPath
       ]);
 
@@ -70,7 +90,7 @@ export async function mergeClips(
       }
     }
 
-    console.log(`[Process ${jobId}] All segments extracted. Writing manifest...`);
+    logJob(jobId, `All clips successfully cut. Creating concatenation manifest...`);
 
     // Create FFmpeg concat manifest file
     manifestPath = path.join(TEMP_DIR, `${jobId}_manifest.txt`);
@@ -81,11 +101,11 @@ export async function mergeClips(
 
     fs.writeFileSync(manifestPath, manifestLines.join('\n'));
 
-    // Merge clips using FFmpeg
+    // Merge clips using FFmpeg concat
     const outputFilename = `${jobId}_highlight.mp4`;
     const finalOutputPath = path.join(PUBLIC_OUTPUT_DIR, outputFilename);
 
-    console.log(`[Process ${jobId}] Running FFmpeg merge...`);
+    logJob(jobId, `Stitching all highlight segments together using FFmpeg concat...`);
     await runBinary(binStatus.ffmpeg, [
       '-y',
       '-f', 'concat',
@@ -99,6 +119,7 @@ export async function mergeClips(
       throw new Error('Merge completed but output file was not found');
     }
 
+    logJob(jobId, `Merged highlight compilation ready at /output/${outputFilename}`);
     return `/output/${outputFilename}`;
 
   } finally {
@@ -106,6 +127,7 @@ export async function mergeClips(
     if (fullVideoPath && fs.existsSync(fullVideoPath)) {
       try {
         fs.unlinkSync(fullVideoPath);
+        logJob(jobId, `Cleaned up local source video storage.`);
       } catch (e) {
         console.error(`Failed to delete temporary full video ${fullVideoPath}:`, e);
       }
