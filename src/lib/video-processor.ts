@@ -40,11 +40,11 @@ export async function mergeClips(
       fs.mkdirSync(PUBLIC_OUTPUT_DIR, { recursive: true });
     }
 
-    logJob(jobId, `Downloading full video in 480p format...`);
+    logJob(jobId, `Downloading full video in up to 1080p HD format...`);
     
-    // Download full video once (efficiently and bypassing throttling)
+    // Download full video once (efficiently and bypassing throttling) at up to 1080p
     await runBinary(binStatus.ytDlp, [
-      '-f', 'bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480][ext=mp4]/best[ext=mp4]/best',
+      '-f', 'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best[ext=mp4]/best',
       '--ffmpeg-location', binStatus.ffmpeg,
       '-o', fullVideoPath,
       '--no-playlist',
