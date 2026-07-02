@@ -1,0 +1,133 @@
+import path from 'path';
+import fs from 'fs';
+import { runBinary } from '@/lib/cmd-runner';
+
+const TEMP_DIR = path.join(process.cwd(), 'temp');
+const PUBLIC_OUTPUT_DIR = path.join(process.cwd(), 'public', 'output');
+
+export async function mergeClips(
+  url: string,
+  highlights: Array<{ start: number; end: number; title: string }>,
+  jobId: string,
+  padding: number,
+  binStatus: { ffmpeg: string; ytDlp: string }
+): Promise<string> {
+  const localClipFiles: string[] = [];
+  let manifestPath = '';
+  const fullVideoPath = path.join(TEMP_DIR, `${jobId}_full.mp4`);
+
+  try {
+    // Setup directories
+    if (!fs.existsSync(TEMP_DIR)) {
+      fs.mkdirSync(TEMP_DIR, { recursive: true });
+    }
+    if (!fs.existsSync(PUBLIC_OUTPUT_DIR)) {
+      fs.mkdirSync(PUBLIC_OUTPUT_DIR, { recursive: true });
+    }
+
+    console.log(`[Process ${jobId}] Downloading full video in 480p to bypass YouTube throttling...`);
+    
+    // Download full video once (efficiently and bypassing throttling)
+    await runBinary(binStatus.ytDlp, [
+      '-f', 'bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480][ext=mp4]/best[ext=mp4]/best',
+      '--ffmpeg-location', binStatus.ffmpeg,
+      '-o', fullVideoPath,
+      '--no-playlist',
+      url
+    ]);
+
+    if (!fs.existsSync(fullVideoPath)) {
+      throw new Error(`Failed to download full source video for highlights compilation`);
+    }
+
+    console.log(`[Process ${jobId}] Source video downloaded. Size: ${(fs.statSync(fullVideoPath).size / 1024 / 1024).toFixed(2)} MB. Extracting clips locally...`);
+
+    // Extract segments locally (instantaneous and safe from throttling)
+    for (let index = 0; index < highlights.length; index++) {
+      const highlight = highlights[index];
+      const rawStart = Math.max(0, highlight.start - padding);
+      const rawEnd = highlight.end + padding;
+      const duration = rawEnd - rawStart;
+
+      const clipFilename = `${jobId}_clip_${index}.mp4`;
+      const clipPath = path.join(TEMP_DIR, clipFilename);
+      localClipFiles.push(clipPath);
+
+      console.log(`[Process ${jobId}] Extracting segment ${index + 1}: ${rawStart.toFixed(2)}s (duration ${duration.toFixed(2)}s)`);
+
+      // ffmpeg -y -ss START -t DURATION -i fullVideoPath -c copy clipPath
+      await runBinary(binStatus.ffmpeg, [
+        '-y',
+        '-ss', rawStart.toFixed(2),
+        '-t', duration.toFixed(2),
+        '-i', fullVideoPath,
+        '-c', 'copy',
+        clipPath
+      ]);
+
+      if (!fs.existsSync(clipPath)) {
+        throw new Error(`Failed to extract clip segment ${index + 1}`);
+      }
+    }
+
+    console.log(`[Process ${jobId}] All segments extracted. Writing manifest...`);
+
+    // Create FFmpeg concat manifest file
+    manifestPath = path.join(TEMP_DIR, `${jobId}_manifest.txt`);
+    const manifestLines = localClipFiles.map((clipFile) => {
+      const normalizedPath = clipFile.replace(/\\/g, '/');
+      return `file '${normalizedPath}'`;
+    });
+
+    fs.writeFileSync(manifestPath, manifestLines.join('\n'));
+
+    // Merge clips using FFmpeg
+    const outputFilename = `${jobId}_highlight.mp4`;
+    const finalOutputPath = path.join(PUBLIC_OUTPUT_DIR, outputFilename);
+
+    console.log(`[Process ${jobId}] Running FFmpeg merge...`);
+    await runBinary(binStatus.ffmpeg, [
+      '-y',
+      '-f', 'concat',
+      '-safe', '0',
+      '-i', manifestPath,
+      '-c', 'copy',
+      finalOutputPath
+    ]);
+
+    if (!fs.existsSync(finalOutputPath)) {
+      throw new Error('Merge completed but output file was not found');
+    }
+
+    return `/output/${outputFilename}`;
+
+  } finally {
+    // Cleanup temporary full video
+    if (fullVideoPath && fs.existsSync(fullVideoPath)) {
+      try {
+        fs.unlinkSync(fullVideoPath);
+      } catch (e) {
+        console.error(`Failed to delete temporary full video ${fullVideoPath}:`, e);
+      }
+    }
+
+    // Cleanup temporary clips and manifest
+    for (const clipFile of localClipFiles) {
+      if (fs.existsSync(clipFile)) {
+        try {
+          fs.unlinkSync(clipFile);
+        } catch (e) {
+          console.error(`Failed to delete temporary clip ${clipFile}:`, e);
+        }
+      }
+    }
+
+    if (manifestPath && fs.existsSync(manifestPath)) {
+      try {
+        fs.unlinkSync(manifestPath);
+      } catch (e) {
+        console.error('Failed to delete manifest file:', e);
+      }
+    }
+  }
+}
