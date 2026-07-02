@@ -38,6 +38,80 @@ interface VideoMetadata {
   channel: string;
 }
 
+const determineProgressFromLogs = (logs: string[], isMergeOrAutoMerge: boolean) => {
+  if (!logs || logs.length === 0) return { step: 'fetching_meta', progress: 5 };
+
+  const hasLog = (phrase: string) => logs.some(l => l.toLowerCase().includes(phrase.toLowerCase()));
+
+  // 1. Check for final states
+  if (hasLog('Stitch and merge completed') || hasLog('Merged highlight compilation ready')) {
+    return { step: 'completed', progress: 100 };
+  }
+
+  // 2. Check for stitching / merging
+  if (hasLog('Stitching all highlight segments') || hasLog('concat')) {
+    return { step: 'merging_video', progress: 95 };
+  }
+
+  // 3. Check for individual clip downloading / processing
+  const clippingLog = [...logs].reverse().find(l => l.toLowerCase().includes('clipping segment'));
+  if (clippingLog) {
+    const match = clippingLog.match(/clipping segment (\d+)\/(\d+)/i);
+    if (match) {
+      const current = parseInt(match[1], 10);
+      const total = parseInt(match[2], 10);
+      const percent = 70 + Math.floor((current / total) * 20); // 70% to 90%
+      return { step: 'processing_clips', progress: percent };
+    }
+    return { step: 'processing_clips', progress: 80 };
+  }
+
+  if (hasLog('Source video downloaded successfully') || hasLog('All clips successfully cut')) {
+    return { step: 'processing_clips', progress: 70 };
+  }
+
+  if (hasLog('Downloading full video in 480p')) {
+    return { step: 'processing_clips', progress: 65 };
+  }
+
+  if (hasLog('Analysis complete') || hasLog('Successfully parsed') || hasLog('Auto-Merge active')) {
+    return { step: 'processing_clips', progress: 60 };
+  }
+
+  // 4. Gemini Audio Analysis
+  if (hasLog('Sending audio analysis request') || hasLog('Gemini analysis finished') || hasLog('gemini-3.5-flash') || hasLog('gemini-2.5-flash')) {
+    return { step: 'ai_analyzing', progress: 50 };
+  }
+
+  if (hasLog('Waiting for Gemini media processor') || hasLog('Audio file status is PROCESSING')) {
+    return { step: 'ai_analyzing', progress: 45 };
+  }
+
+  if (hasLog('Uploading audio track to Google Gemini') || hasLog('File uploaded to Gemini successfully')) {
+    return { step: 'uploading_gemini', progress: 35 };
+  }
+
+  if (hasLog('Audio download finished')) {
+    return { step: 'uploading_gemini', progress: 30 };
+  }
+
+  // 5. Downloading Audio
+  if (hasLog('Downloading audio track')) {
+    return { step: 'downloading_audio', progress: 15 };
+  }
+
+  // 6. Fetching Metadata
+  if (hasLog('Fetching video metadata') || hasLog('Starting analysis job')) {
+    return { step: 'fetching_meta', progress: 10 };
+  }
+
+  if (isMergeOrAutoMerge && (hasLog('Starting highlights merging') || hasLog('Downloading full video'))) {
+    return { step: 'processing_clips', progress: 65 };
+  }
+
+  return { step: 'fetching_meta', progress: 5 };
+};
+
 export default function Dashboard() {
   // Binary Setup State
   const [binStatus, setBinStatus] = useState<{ ffmpeg: string | null; ytDlp: string | null; isReady: boolean; error?: string } | null>(null);
@@ -94,7 +168,7 @@ export default function Dashboard() {
     };
   }, []);
 
-  const startPollingLogs = (targetJobId: string) => {
+  const startPollingLogs = (targetJobId: string, isMergeJob = false) => {
     if (pollingIntervalRef.current) {
       clearInterval(pollingIntervalRef.current);
     }
@@ -105,6 +179,18 @@ export default function Dashboard() {
         const data = await res.json();
         if (data.logs) {
           setJobLogs(data.logs);
+          const { step, progress } = determineProgressFromLogs(data.logs, autoMerge || isMergeJob);
+          
+          setStatusStep(prev => {
+            if (prev === 'completed' || prev === 'done_analysis' || prev === 'error' || prev === 'idle') {
+              return prev;
+            }
+            return step as any;
+          });
+          setProgressPercent(prev => {
+            if (prev >= 100) return prev;
+            return progress;
+          });
         }
       } catch (err) {
         console.error('Failed to poll logs:', err);
@@ -203,61 +289,7 @@ export default function Dashboard() {
     return (match && match[2].length === 11) ? match[2] : null;
   };
 
-  // Clean loading timer
-  const clearLoadingTimer = () => {
-    if (loadingTimerRef.current) {
-      clearInterval(loadingTimerRef.current);
-      loadingTimerRef.current = null;
-    }
-  };
 
-  // Simulated Stepper Progress based on estimated time
-  const startSimulatedLoading = () => {
-    clearLoadingTimer();
-    setStatusStep('fetching_meta');
-    setProgressPercent(5);
-
-    let secondsElapsed = 0;
-    loadingTimerRef.current = setInterval(() => {
-      secondsElapsed += 1;
-
-      if (autoMerge) {
-        if (secondsElapsed <= 3) {
-          setStatusStep('fetching_meta');
-          setProgressPercent(Math.min(10, 2 + secondsElapsed * 2.5));
-        } else if (secondsElapsed > 3 && secondsElapsed <= 12) {
-          setStatusStep('downloading_audio');
-          setProgressPercent(Math.min(30, 10 + (secondsElapsed - 3) * 2.2));
-        } else if (secondsElapsed > 12 && secondsElapsed <= 18) {
-          setStatusStep('uploading_gemini');
-          setProgressPercent(Math.min(45, 30 + (secondsElapsed - 12) * 2.5));
-        } else if (secondsElapsed > 18 && secondsElapsed <= 35) {
-          setStatusStep('ai_analyzing');
-          setProgressPercent(Math.min(70, 45 + (secondsElapsed - 18) * 1.5));
-        } else if (secondsElapsed > 35 && secondsElapsed <= 55) {
-          setStatusStep('processing_clips');
-          setProgressPercent(Math.min(90, 70 + (secondsElapsed - 35) * 1));
-        } else {
-          setStatusStep('merging_video');
-          setProgressPercent(Math.min(98, 90 + Math.floor((secondsElapsed - 55) / 2)));
-        }
-      } else {
-        if (secondsElapsed <= 3) {
-          setStatusStep('fetching_meta');
-          setProgressPercent(Math.min(15, 5 + secondsElapsed * 3));
-        } else if (secondsElapsed > 3 && secondsElapsed <= 12) {
-          setStatusStep('downloading_audio');
-          setProgressPercent(Math.min(45, 15 + (secondsElapsed - 3) * 3));
-        } else if (secondsElapsed > 12 && secondsElapsed <= 18) {
-          setStatusStep('uploading_gemini');
-          setProgressPercent(Math.min(65, 45 + (secondsElapsed - 12) * 3));
-        } else {
-          setStatusStep('ai_analyzing');
-          setProgressPercent(Math.min(95, 65 + Math.floor((secondsElapsed - 18) / 2)));
-        }
-      }
-    }, 1000);
-  };
 
   // 2. Submit URL for AI Analysis
   const handleAnalyze = async (e: React.FormEvent) => {
@@ -272,8 +304,11 @@ export default function Dashboard() {
     const generatedJobId = Math.random().toString(36).substring(2, 9);
     setJobId(generatedJobId);
 
-    startSimulatedLoading();
-    startPollingLogs(generatedJobId);
+    setStatusStep('fetching_meta');
+    setProgressPercent(5);
+    setJobLogs(['Initializing job...']);
+    startPollingLogs(generatedJobId, false);
+    
     setStatusError('');
     setMergedVideoUrl('');
     setActivePreviewClip(null);
@@ -300,7 +335,6 @@ export default function Dashboard() {
         throw new Error(data.error || 'Failed to analyze video');
       }
 
-      clearLoadingTimer();
       stopPollingLogs();
       setVideoMeta(data.metadata);
       setJobId(data.jobId);
@@ -322,7 +356,6 @@ export default function Dashboard() {
       }
 
     } catch (err: any) {
-      clearLoadingTimer();
       stopPollingLogs();
       setStatusStep('error');
       setStatusError(err.message || 'An unexpected error occurred.');
@@ -341,18 +374,10 @@ export default function Dashboard() {
     if (!jobId) setJobId(targetJobId);
 
     setStatusStep('processing_clips');
-    startPollingLogs(targetJobId);
     setProgressPercent(15);
+    setJobLogs(['Starting highlights merging...']);
+    startPollingLogs(targetJobId, true);
     setStatusError('');
-
-    // Simulated progress during processing
-    let procPercent = 15;
-    const procTimer = setInterval(() => {
-      procPercent += 5;
-      if (procPercent < 80) {
-        setProgressPercent(procPercent);
-      }
-    }, 1200);
 
     try {
       const response = await fetch('/api/process', {
@@ -366,7 +391,6 @@ export default function Dashboard() {
         })
       });
 
-      clearInterval(procTimer);
       const data = await response.json();
 
       if (!response.ok) {
@@ -384,7 +408,6 @@ export default function Dashboard() {
       }, 1000);
 
     } catch (err: any) {
-      clearInterval(procTimer);
       stopPollingLogs();
       setStatusStep('error');
       setStatusError(err.message || 'An error occurred during video generation.');

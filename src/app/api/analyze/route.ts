@@ -30,6 +30,7 @@ function buildGamingPrompt(
   totalDurationSecs: number,
   maxClips: number,
   gameMode: string,
+  minClipDuration: number,
   customPrompt?: string
 ): string {
   const durationMins = Math.floor(totalDurationSecs / 60);
@@ -45,7 +46,7 @@ CRITICAL TIMESTAMP RULES:
 - "start" and "end" MUST be whole INTEGER SECONDS from the start of the video.
 - Example: 4 minutes 30 seconds = 270  (NOT 4.5 or "4:30")
 - Example: 1 hour 2 min 15 sec = 3735  (NOT 62.15 or 62:15)
-- Each clip: minimum 20 seconds, maximum 120 seconds long.
+- Each clip: minimum ${minClipDuration} seconds, maximum 120 seconds long.
 - Clips must NOT overlap. Sort by start time.
 - Find between ${Math.max(5, Math.floor(maxClips * 0.6))} and ${maxClips} highlights.
 
@@ -146,7 +147,7 @@ Audio duration: ${durationMins} minutes ${durationRemSecs} seconds (${totalDurat
 • 4 minutes 30 seconds → 270   ✓ CORRECT
 • 4.5  or  "4:30"              ✗ WRONG — breaks the system
 • 1 hour 15 min 45 sec → 4545  ✓ CORRECT
-• Minimum clip duration: 20 seconds  (end - start >= 20)
+• Minimum clip duration: ${minClipDuration} seconds  (end - start >= ${minClipDuration})
 • Maximum clip duration: 120 seconds (end - start <= 120)
 • NO overlapping clips
 • Sort by start time, earliest first
@@ -303,33 +304,75 @@ export async function POST(request: Request) {
     addJobLog(jobId, `Audio is ACTIVE and ready for analysis.`);
 
     // 8. Build prompt and run analysis
-    const clampedMaxClips = Math.max(5, Math.min(25, maxClips));
-    const aiPrompt = buildGamingPrompt(videoDuration, clampedMaxClips, gameMode, prompt);
+    // Determine dynamic minimum clip duration and max clips based on video length
+    let minClipDuration = 25;
+    let clampedMaxClips = Math.max(5, Math.min(25, maxClips));
+    
+    if (videoDuration < 60) {
+      minClipDuration = 8;
+      clampedMaxClips = Math.max(1, Math.min(maxClips, Math.floor(videoDuration / 10)));
+    } else if (videoDuration < 180) {
+      minClipDuration = 12;
+      clampedMaxClips = Math.max(2, Math.min(maxClips, Math.floor(videoDuration / 20)));
+    } else if (videoDuration < 300) {
+      minClipDuration = 18;
+      clampedMaxClips = Math.max(3, Math.min(maxClips, Math.floor(videoDuration / 30)));
+    }
 
-    addJobLog(jobId, `Sending audio analysis request to gemini-2.5-flash (clampedMaxClips=${clampedMaxClips}, gameMode=${gameMode})...`);
-    const aiResponse = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            {
-              fileData: {
-                fileUri: uploadResult.uri,
-                mimeType: uploadResult.mimeType || 'audio/mp3',
+    const aiPrompt = buildGamingPrompt(videoDuration, clampedMaxClips, gameMode, minClipDuration, prompt);
+
+    let aiResponse;
+    try {
+      addJobLog(jobId, `Sending audio analysis request to gemini-3.5-flash (clampedMaxClips=${clampedMaxClips}, gameMode=${gameMode}, minClipDuration=${minClipDuration}s)...`);
+      aiResponse = await ai.models.generateContent({
+        model: 'gemini-3.5-flash',
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                fileData: {
+                  fileUri: uploadResult.uri,
+                  mimeType: uploadResult.mimeType || 'audio/mp3',
+                },
               },
-            },
-            { text: aiPrompt },
-          ],
+              { text: aiPrompt },
+            ],
+          },
+        ],
+        config: {
+          responseMimeType: 'application/json',
+          thinkingConfig: {
+            thinkingBudget: 8000,
+          },
         },
-      ],
-      config: {
-        responseMimeType: 'application/json',
-        thinkingConfig: {
-          thinkingBudget: 8000,
+      });
+    } catch (err: any) {
+      addJobLog(jobId, `gemini-3.5-flash is not available or failed (${err.message || err}). Falling back to gemini-2.5-flash...`);
+      aiResponse = await ai.models.generateContent({
+        model: 'gemini-2.5-flash',
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                fileData: {
+                  fileUri: uploadResult.uri,
+                  mimeType: uploadResult.mimeType || 'audio/mp3',
+                },
+              },
+              { text: aiPrompt },
+            ],
+          },
+        ],
+        config: {
+          responseMimeType: 'application/json',
+          thinkingConfig: {
+            thinkingBudget: 8000,
+          },
         },
-      },
-    });
+      });
+    }
 
     const responseText = aiResponse.text || '[]';
     addJobLog(jobId, `Gemini analysis finished. Parsing raw response...`);
@@ -338,28 +381,44 @@ export async function POST(request: Request) {
     type Highlight = { start: number; end: number; title: string; reason: string; type: string };
     let highlights: Highlight[] = [];
 
-    try {
-      const parsed = JSON.parse(responseText.trim());
-      highlights = Array.isArray(parsed) ? parsed : [];
-    } catch {
-      addJobLog(jobId, `Direct JSON parse failed. Extracting array contents using regex...`);
+    const tryParseHighlights = (rawText: string): Highlight[] => {
+      try {
+        const parsed = JSON.parse(rawText.trim());
+        if (Array.isArray(parsed)) {
+          return parsed;
+        } else if (parsed && typeof parsed === 'object') {
+          const potentialArray = parsed.highlights || parsed.clips || parsed.data || Object.values(parsed).find(Array.isArray);
+          if (Array.isArray(potentialArray)) {
+            return potentialArray;
+          }
+        }
+      } catch {
+        // Fall through to regex extraction
+      }
+      return [];
+    };
+
+    highlights = tryParseHighlights(responseText);
+    
+    if (highlights.length === 0) {
+      addJobLog(jobId, `Direct JSON parse failed or returned empty list. Extracting array contents using regex...`);
       const match =
         responseText.match(/```json([\s\S]*?)```/) ||
         responseText.match(/```([\s\S]*?)```/) ||
-        responseText.match(/(\[[\s\S]*?\])/);
+        responseText.match(/(\[[\s\S]*?\])/) ||
+        responseText.match(/(\{[\s\S]*?\})/);
+        
       if (match) {
-        try {
-          const raw = (match[1] ?? match[0]).trim();
-          const parsed = JSON.parse(raw);
-          highlights = Array.isArray(parsed) ? parsed : [];
-          addJobLog(jobId, `Extracted ${highlights.length} clips from markdown JSON blocks.`);
-        } catch {
-          addJobLog(jobId, `Regex extraction also failed. Raw response length: ${responseText.length}`);
-        }
+        const raw = (match[1] ?? match[0]).trim();
+        highlights = tryParseHighlights(raw);
       }
     }
 
-    addJobLog(jobId, `Successfully parsed ${highlights.length} highlights from AI.`);
+    if (highlights.length === 0) {
+      addJobLog(jobId, `WARNING: Gemini returned 0 highlights. Raw response output: "${responseText.substring(0, 500)}"`);
+    } else {
+      addJobLog(jobId, `Successfully parsed ${highlights.length} highlights from AI.`);
+    }
 
     // 10. Auto-fix timestamp units if AI returned minutes instead of seconds
     if (highlights.length > 0) {
@@ -387,8 +446,8 @@ export async function POST(request: Request) {
             e = Math.round(h.end * scale);
           }
 
-          if (e - s < 20) e = s + 25;
-          if (e > videoDuration) { e = Math.floor(videoDuration) - 1; s = Math.max(0, e - 30); }
+          if (e - s < minClipDuration) e = s + minClipDuration;
+          if (e > videoDuration) { e = Math.floor(videoDuration) - 1; s = Math.max(0, e - minClipDuration); }
           return { ...h, start: s, end: e };
         });
 
@@ -399,15 +458,14 @@ export async function POST(request: Request) {
     // 11. Round timestamps to integers
     highlights = highlights.map((h) => ({ ...h, start: Math.round(h.start), end: Math.round(h.end) }));
 
-    // Enforce MINIMUM clip duration of 25 seconds for smooth gaming context
-    const MIN_CLIP_DURATION = 25;
+    // Enforce MINIMUM clip duration for smooth gaming context
     highlights = highlights.map((h) => {
       let s = h.start;
       let e = h.end;
       const currentDuration = e - s;
 
-      if (currentDuration < MIN_CLIP_DURATION) {
-        const needed = MIN_CLIP_DURATION - currentDuration;
+      if (currentDuration < minClipDuration) {
+        const needed = minClipDuration - currentDuration;
         // Shift start back by 60% of padding, shift end forward by 40%
         const padStart = Math.floor(needed * 0.6);
         const padEnd = needed - padStart;
@@ -417,16 +475,16 @@ export async function POST(request: Request) {
 
         // Re-adjust boundaries
         if (s === 0) {
-          e = Math.min(Math.floor(videoDuration), MIN_CLIP_DURATION);
+          e = Math.min(Math.floor(videoDuration), minClipDuration);
         }
         if (e === Math.floor(videoDuration)) {
-          s = Math.max(0, e - MIN_CLIP_DURATION);
+          s = Math.max(0, e - minClipDuration);
         }
       }
       return { ...h, start: s, end: e };
     });
 
-    addJobLog(jobId, `Enforced minimum 25s highlight durations. Normalizing clip list...`);
+    addJobLog(jobId, `Enforced minimum ${minClipDuration}s highlight durations. Normalizing clip list...`);
 
     // 12. Filter out invalid clips
     const valid = highlights.filter((h) => {
