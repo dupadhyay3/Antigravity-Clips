@@ -58,7 +58,11 @@ export async function mergeClips(
     const fileSizeMB = (fs.statSync(fullVideoPath).size / 1024 / 1024).toFixed(2);
     logJob(jobId, `Source video downloaded successfully (${fileSizeMB} MB). Extracting clips with keyframe-accurate re-encoding...`);
 
-    // Extract segments locally (instantaneous and safe from throttling)
+    // Extract segments locally using keyframe-accurate stream copy (NO quality loss)
+    // First pass: fast stream copy at keyframe boundaries
+    // Second pass (optional): re-encode only if precise cuts needed for transitions
+    const EXTRACT_PRECISE = false; // Set true for frame-perfect cuts (slower, re-encodes)
+    
     for (let index = 0; index < highlights.length; index++) {
       const highlight = highlights[index];
       const rawStart = Math.max(0, highlight.start - padding);
@@ -69,21 +73,35 @@ export async function mergeClips(
       const clipPath = path.join(TEMP_DIR, clipFilename);
       localClipFiles.push(clipPath);
 
-      logJob(jobId, `Clipping segment ${index + 1}/${highlights.length}: "${highlight.title}" (${rawStart.toFixed(2)}s to ${rawEnd.toFixed(2)}s)`);
+      logJob(jobId, `Clipping segment ${index + 1}/${highlights.length}: "${highlight.title}" (${rawStart.toFixed(3)}s to ${rawEnd.toFixed(3)}s)`);
 
-      // Re-encode video using libx264 veryfast and AAC audio for frame-accurate seek cuts
-      await runBinary(binStatus.ffmpeg, [
-        '-y',
-        '-ss', rawStart.toFixed(2),
-        '-t', duration.toFixed(2),
-        '-i', fullVideoPath,
-        '-c:v', 'libx264',
-        '-crf', '22',
-        '-preset', 'veryfast',
-        '-c:a', 'aac',
-        '-b:a', '128k',
-        clipPath
-      ]);
+      if (EXTRACT_PRECISE) {
+        // Frame-accurate re-encode (preserves quality with high bitrate)
+        await runBinary(binStatus.ffmpeg, [
+          '-y',
+          '-ss', rawStart.toFixed(3),
+          '-t', duration.toFixed(3),
+          '-i', fullVideoPath,
+          '-c:v', 'libx264',
+          '-crf', '18',
+          '-preset', 'medium',
+          '-c:a', 'aac',
+          '-b:a', '192k',
+          clipPath
+        ]);
+      } else {
+        // Keyframe-accurate stream copy (instant, zero quality loss)
+        // -avoid_negative_ts make_zero fixes timestamp issues for concat
+        await runBinary(binStatus.ffmpeg, [
+          '-y',
+          '-ss', rawStart.toFixed(3),
+          '-t', duration.toFixed(3),
+          '-i', fullVideoPath,
+          '-c', 'copy',
+          '-avoid_negative_ts', 'make_zero',
+          clipPath
+        ]);
+      }
 
       if (!fs.existsSync(clipPath)) {
         throw new Error(`Failed to extract clip segment ${index + 1}`);
