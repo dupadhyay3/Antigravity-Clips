@@ -1,24 +1,10 @@
 import path from 'path';
 import fs from 'fs';
 import { runBinary } from '@/lib/cmd-runner';
+import { logJob } from '@/lib/log-manager';
 
 const TEMP_DIR = path.join(process.cwd(), 'temp');
 const PUBLIC_OUTPUT_DIR = path.join(process.cwd(), 'public', 'output');
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Real-time Logging Helper for Video Processing Phase
-// ─────────────────────────────────────────────────────────────────────────────
-function logJob(jobId: string, message: string) {
-  const globalLogStore = (global as any).logStore || {};
-  if (!globalLogStore[jobId]) {
-    globalLogStore[jobId] = [];
-  }
-  const timestamp = new Date().toLocaleTimeString();
-  const formatted = `[${timestamp}] ${message}`;
-  globalLogStore[jobId].push(formatted);
-  (global as any).logStore = globalLogStore;
-  console.log(`[Process ${jobId}] ${message}`);
-}
 
 export async function mergeClips(
   url: string,
@@ -43,15 +29,39 @@ export async function mergeClips(
     logJob(jobId, `Downloading full video in up to 1080p HD format...`);
     
     // Download full video once (efficiently and bypassing throttling) at up to 1080p
-    await runBinary(binStatus.ytDlp, [
+    let videoDownloaded = false;
+    const primaryVideoArgs = [
       '-f', 'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best[ext=mp4]/best',
       '--ffmpeg-location', binStatus.ffmpeg,
       '-o', fullVideoPath,
       '--no-playlist',
+      '--js-runtimes', 'node',
       url
-    ]);
+    ];
 
-    if (!fs.existsSync(fullVideoPath)) {
+    try {
+      await runBinary(binStatus.ytDlp, primaryVideoArgs);
+      if (fs.existsSync(fullVideoPath) && fs.statSync(fullVideoPath).size > 0) {
+        videoDownloaded = true;
+      }
+    } catch (err) {
+      logJob(jobId, `Primary video format failed, trying fallback...`);
+    }
+
+    if (!videoDownloaded) {
+      logJob(jobId, `Fallback: trying any available video format...`);
+      const fallbackVideoArgs = [
+        '-f', 'bestvideo+bestaudio/best',
+        '--ffmpeg-location', binStatus.ffmpeg,
+        '-o', fullVideoPath,
+        '--no-playlist',
+        '--js-runtimes', 'node',
+        url
+      ];
+      await runBinary(binStatus.ytDlp, fallbackVideoArgs);
+    }
+
+    if (!fs.existsSync(fullVideoPath) || fs.statSync(fullVideoPath).size === 0) {
       throw new Error(`Failed to download full source video for highlights compilation`);
     }
 
@@ -61,7 +71,7 @@ export async function mergeClips(
     // Extract segments locally using keyframe-accurate stream copy (NO quality loss)
     // First pass: fast stream copy at keyframe boundaries
     // Second pass (optional): re-encode only if precise cuts needed for transitions
-    const EXTRACT_PRECISE = false; // Set true for frame-perfect cuts (slower, re-encodes)
+    const EXTRACT_PRECISE = false; // Keyframe stream copy (instant, zero quality loss). Set true only for frame-perfect cuts (slow, re-encodes)
     
     for (let index = 0; index < highlights.length; index++) {
       const highlight = highlights[index];
@@ -74,6 +84,7 @@ export async function mergeClips(
       localClipFiles.push(clipPath);
 
       logJob(jobId, `Clipping segment ${index + 1}/${highlights.length}: "${highlight.title}" (${rawStart.toFixed(3)}s to ${rawEnd.toFixed(3)}s)`);
+      logJob(jobId, `  Extraction mode: ${EXTRACT_PRECISE ? 'Frame-accurate re-encode (libx264 CRF 18)' : 'Keyframe stream copy (instant)'}`);
 
       if (EXTRACT_PRECISE) {
         // Frame-accurate re-encode (preserves quality with high bitrate)

@@ -4,24 +4,10 @@ import fs from 'fs';
 import { getBinariesStatus } from '@/lib/bin-manager';
 import { runBinary } from '@/lib/cmd-runner';
 import { mergeClips } from '@/lib/video-processor';
+import { logJob } from '@/lib/log-manager';
 import { GoogleGenAI } from '@google/genai';
 
 const TEMP_DIR = path.join(process.cwd(), 'temp');
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Real-time Global Job Logging Helper
-// ─────────────────────────────────────────────────────────────────────────────
-function addJobLog(jobId: string, message: string) {
-  const globalLogStore = (global as any).logStore || {};
-  if (!globalLogStore[jobId]) {
-    globalLogStore[jobId] = [];
-  }
-  const timestamp = new Date().toLocaleTimeString();
-  const formatted = `[${timestamp}] ${message}`;
-  globalLogStore[jobId].push(formatted);
-  (global as any).logStore = globalLogStore; // Ensure saved back to global context
-  console.log(`[Job ${jobId}] ${message}`);
-}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Build the gaming highlight prompt based on game mode
@@ -141,6 +127,27 @@ Audio duration: ${durationMins} minutes ${durationRemSecs} seconds (${totalDurat
 • Ability activation / killstreak (UAV, Precision Airstrike) sounds at key moments
 
 ════════════════════════════════════════════
+⚠️  CRITICAL: VERIFY TIMESTAMPS BY LISTENING
+════════════════════════════════════════════
+• Do NOT guess timestamps — listen to the audio and note exact moments
+• Count seconds from video start for EACH highlight independently
+• If unsure, prefer LATER timestamps (conservative) over earlier
+• Re-play the audio segment mentally: "At 270s I hear X, at 310s it ends"
+
+════════════════════════════════════════════
+📝 TIMESTAMP FORMAT EXAMPLES (memorize these):
+════════════════════════════════════════════
+• 0:30   → 30
+• 1:45   → 105
+• 4:30   → 270
+• 10:00  → 600
+• 25:15  → 1515
+• 1:02:30 → 3750
+
+WRONG FORMATS (will break the system):
+• "4:30", "4.5", "04:30", "4m30s", "4 min 30 sec"
+
+════════════════════════════════════════════
 ⚠️  TIMESTAMP FORMAT — STRICTLY REQUIRED:
 ════════════════════════════════════════════
 • "start" and "end" = WHOLE INTEGER SECONDS from video start
@@ -153,6 +160,8 @@ Audio duration: ${durationMins} minutes ${durationRemSecs} seconds (${totalDurat
 • Sort by start time, earliest first
 • Find AT LEAST ${maxClips} clips — scan the ENTIRE ${durationMins}-minute video, don't stop early
 • Ensure VARIETY: find clutches AND multi-kills AND funny moments AND movement plays
+• Prefer highlights with CLEAR AUDIO SIGNALS (kill sounds, voice reactions, announcer)
+• Avoid "silent" visual-only moments — audio is your only signal
 
 ════════════════════════════════════════════
 OUTPUT FORMAT — RAW JSON ONLY:
@@ -208,12 +217,12 @@ export async function POST(request: Request) {
     jobId = clientJobId || Math.random().toString(36).substring(2, 9);
     tempAudioPath = path.join(TEMP_DIR, `${jobId}_audio.mp3`);
 
-    addJobLog(jobId, `Starting analysis job for URL: ${url}`);
+    logJob(jobId, `Starting analysis job for URL: ${url}`);
 
     // 1. Verify binaries are ready
     const binStatus = await getBinariesStatus();
     if (!binStatus.isReady || !binStatus.ytDlp || !binStatus.ffmpeg) {
-      addJobLog(jobId, `ERROR: Core binaries yt-dlp or ffmpeg are not configured.`);
+      logJob(jobId, `ERROR: Core binaries yt-dlp or ffmpeg are not configured.`);
       return NextResponse.json(
         { error: 'Binary dependencies (yt-dlp or ffmpeg) are not ready. Please call the /api/setup endpoint.' },
         { status: 500 }
@@ -223,7 +232,7 @@ export async function POST(request: Request) {
     // 2. Establish API Key
     apiKeyToUse = apiKey || process.env.GEMINI_API_KEY || '';
     if (!apiKeyToUse) {
-      addJobLog(jobId, `ERROR: Gemini API Key is missing.`);
+      logJob(jobId, `ERROR: Gemini API Key is missing.`);
       return NextResponse.json(
         { error: 'Gemini API Key is missing. Please provide it in the Settings panel.' },
         { status: 400 }
@@ -236,10 +245,11 @@ export async function POST(request: Request) {
     }
 
     // 4. Fetch metadata
-    addJobLog(jobId, `Fetching video metadata from YouTube...`);
+    logJob(jobId, `Fetching video metadata from YouTube...`);
     const metadataStr = await runBinary(binStatus.ytDlp, [
       '--dump-json',
       '--no-playlist',
+      '--js-runtimes', 'node',
       url,
     ]);
     const metadata = JSON.parse(metadataStr);
@@ -253,31 +263,60 @@ export async function POST(request: Request) {
         : '');
     const videoChannel = metadata.uploader || metadata.channel || 'Unknown Channel';
 
-    addJobLog(jobId, `Video Title: "${videoTitle}"`);
-    addJobLog(jobId, `Video Duration: ${videoDuration} seconds (${Math.floor(videoDuration / 60)} minutes)`);
-    addJobLog(jobId, `Channel: ${videoChannel}`);
+    logJob(jobId, `Video Title: "${videoTitle}"`);
+    logJob(jobId, `Video Duration: ${videoDuration} seconds (${Math.floor(videoDuration / 60)} minutes)`);
+    logJob(jobId, `Channel: ${videoChannel}`);
 
     // 5. Download audio track
-    addJobLog(jobId, `Downloading audio track (extracting ba[abr<=96] to save bandwidth)...`);
-    await runBinary(binStatus.ytDlp, [
+    logJob(jobId, `Downloading audio track (extracting ba[abr<=96] to save bandwidth)...`);
+    let audioDownloaded = false;
+    
+    // Try primary format first (low bandwidth)
+    const primaryAudioArgs = [
       '-f', 'ba[abr<=96]/ba',
       '-x',
       '--audio-format', 'mp3',
       '--ffmpeg-location', binStatus.ffmpeg,
       '-o', tempAudioPath,
       '--no-playlist',
+      '--js-runtimes', 'node',
       url,
-    ]);
+    ];
 
-    if (!fs.existsSync(tempAudioPath)) {
-      throw new Error('Failed to download audio track — file was not created');
+    try {
+      await runBinary(binStatus.ytDlp, primaryAudioArgs);
+      if (fs.existsSync(tempAudioPath) && fs.statSync(tempAudioPath).size > 0) {
+        audioDownloaded = true;
+      }
+    } catch (err) {
+      logJob(jobId, `Primary audio format failed, trying fallback...`);
+    }
+
+    // Fallback: try any available audio format
+    if (!audioDownloaded) {
+      logJob(jobId, `Fallback: trying any available audio format...`);
+      const fallbackAudioArgs = [
+        '-f', 'ba/bestaudio',
+        '-x',
+        '--audio-format', 'mp3',
+        '--ffmpeg-location', binStatus.ffmpeg,
+        '-o', tempAudioPath,
+        '--no-playlist',
+        '--js-runtimes', 'node',
+        url,
+      ];
+      await runBinary(binStatus.ytDlp, fallbackAudioArgs);
+    }
+
+    if (!fs.existsSync(tempAudioPath) || fs.statSync(tempAudioPath).size === 0) {
+      throw new Error('Failed to download audio track — file was not created or is empty');
     }
 
     const audioSizeMB = (fs.statSync(tempAudioPath).size / 1024 / 1024).toFixed(2);
-    addJobLog(jobId, `Audio download finished. File size: ${audioSizeMB} MB`);
+    logJob(jobId, `Audio download finished. File size: ${audioSizeMB} MB`);
 
     // 6. Upload to Gemini Files API
-    addJobLog(jobId, `Uploading audio track to Google Gemini Files API...`);
+    logJob(jobId, `Uploading audio track to Google Gemini Files API...`);
     const ai = new GoogleGenAI({ apiKey: apiKeyToUse });
 
     const uploadResult = await ai.files.upload({
@@ -285,14 +324,14 @@ export async function POST(request: Request) {
       config: { mimeType: 'audio/mp3' },
     });
     uploadedFileName = uploadResult.name || '';
-    addJobLog(jobId, `File uploaded to Gemini successfully: ${uploadedFileName}`);
+    logJob(jobId, `File uploaded to Gemini successfully: ${uploadedFileName}`);
 
     // 7. Wait for file to become ACTIVE
-    addJobLog(jobId, `Waiting for Gemini media processor to index the audio file...`);
+    logJob(jobId, `Waiting for Gemini media processor to index the audio file...`);
     let fileState = await ai.files.get({ name: uploadedFileName });
     let attempts = 0;
     while (fileState.state === 'PROCESSING' && attempts < 20) {
-      addJobLog(jobId, `Audio file status is PROCESSING. Waiting 2 seconds (attempt ${attempts + 1}/20)...`);
+      logJob(jobId, `Audio file status is PROCESSING. Waiting 2 seconds (attempt ${attempts + 1}/20)...`);
       await new Promise((r) => setTimeout(r, 2000));
       fileState = await ai.files.get({ name: uploadedFileName });
       attempts++;
@@ -301,7 +340,7 @@ export async function POST(request: Request) {
     if (fileState.state !== 'ACTIVE') {
       throw new Error(`Gemini file processing failed — state: ${fileState.state}`);
     }
-    addJobLog(jobId, `Audio is ACTIVE and ready for analysis.`);
+    logJob(jobId, `Audio is ACTIVE and ready for analysis.`);
 
     // 8. Build prompt and run analysis
     // Determine dynamic minimum clip duration and max clips based on video length
@@ -323,7 +362,7 @@ export async function POST(request: Request) {
 
     let aiResponse;
     try {
-      addJobLog(jobId, `Sending audio analysis request to gemini-3.5-flash (clampedMaxClips=${clampedMaxClips}, gameMode=${gameMode}, minClipDuration=${minClipDuration}s)...`);
+      logJob(jobId, `Sending audio analysis request to gemini-3.5-flash (clampedMaxClips=${clampedMaxClips}, gameMode=${gameMode}, minClipDuration=${minClipDuration}s)...`);
       aiResponse = await ai.models.generateContent({
         model: 'gemini-3.5-flash',
         contents: [
@@ -348,7 +387,7 @@ export async function POST(request: Request) {
         },
       });
     } catch (err: any) {
-      addJobLog(jobId, `gemini-3.5-flash is not available or failed (${err.message || err}). Falling back to gemini-2.5-flash...`);
+      logJob(jobId, `gemini-3.5-flash is not available or failed (${err.message || err}). Falling back to gemini-2.5-flash...`);
       aiResponse = await ai.models.generateContent({
         model: 'gemini-2.5-flash',
         contents: [
@@ -375,7 +414,7 @@ export async function POST(request: Request) {
     }
 
     const responseText = aiResponse.text || '[]';
-    addJobLog(jobId, `Gemini analysis finished. Parsing raw response...`);
+    logJob(jobId, `Gemini analysis finished. Parsing raw response...`);
 
     // 9. Parse JSON response
     type Highlight = { start: number; end: number; title: string; reason: string; type: string };
@@ -401,7 +440,7 @@ export async function POST(request: Request) {
     highlights = tryParseHighlights(responseText);
     
     if (highlights.length === 0) {
-      addJobLog(jobId, `Direct JSON parse failed or returned empty list. Extracting array contents using regex...`);
+      logJob(jobId, `Direct JSON parse failed or returned empty list. Extracting array contents using regex...`);
       const match =
         responseText.match(/```json([\s\S]*?)```/) ||
         responseText.match(/```([\s\S]*?)```/) ||
@@ -415,9 +454,9 @@ export async function POST(request: Request) {
     }
 
     if (highlights.length === 0) {
-      addJobLog(jobId, `WARNING: Gemini returned 0 highlights. Raw response output: "${responseText.substring(0, 500)}"`);
+      logJob(jobId, `WARNING: Gemini returned 0 highlights. Raw response output: "${responseText.substring(0, 500)}"`);
     } else {
-      addJobLog(jobId, `Successfully parsed ${highlights.length} highlights from AI.`);
+      logJob(jobId, `Successfully parsed ${highlights.length} highlights from AI.`);
     }
 
     // 10. Auto-fix timestamp units if AI returned minutes instead of seconds
@@ -425,8 +464,11 @@ export async function POST(request: Request) {
       const maxTs = Math.max(...highlights.map((h) => h.end));
       const allTiny = highlights.every((h) => h.end - h.start < 2);
 
-      if (allTiny || (videoDuration > 600 && maxTs < videoDuration / 30)) {
-        addJobLog(jobId, `WARNING: Timestamp mismatch detected (maxTs=${maxTs}s but videoDuration=${videoDuration}s). Auto-converting minutes to seconds...`);
+      // Only auto-convert if BOTH conditions met: all clips <2s AND max timestamp suspiciously small
+      // This prevents false triggers on videos where highlights cluster early
+      const suspiciousRatio = videoDuration > 600 && maxTs < videoDuration / 10;
+      if (allTiny && suspiciousRatio) {
+        logJob(jobId, `WARNING: Timestamp mismatch detected (maxTs=${maxTs}s but videoDuration=${videoDuration}s). Auto-converting minutes to seconds...`);
         const scale = videoDuration / maxTs;
 
         highlights = highlights.map((h) => {
@@ -451,7 +493,7 @@ export async function POST(request: Request) {
           return { ...h, start: s, end: e };
         });
 
-        addJobLog(jobId, `Converted timestamp sample: [${highlights[0]?.start}s – ${highlights[0]?.end}s]`);
+        logJob(jobId, `Converted timestamp sample: [${highlights[0]?.start}s – ${highlights[0]?.end}s]`);
       }
     }
 
@@ -484,17 +526,17 @@ export async function POST(request: Request) {
       return { ...h, start: s, end: e };
     });
 
-    addJobLog(jobId, `Enforced minimum ${minClipDuration}s highlight durations. Normalizing clip list...`);
+    logJob(jobId, `Enforced minimum ${minClipDuration}s highlight durations. Normalizing clip list...`);
 
     // 12. Filter out invalid clips
     const valid = highlights.filter((h) => {
       const dur = h.end - h.start;
       if (dur < 8) {
-        addJobLog(jobId, `Discarding invalid clip "${h.title}" (too short: ${dur}s)`);
+        logJob(jobId, `Discarding invalid clip "${h.title}" (too short: ${dur}s)`);
         return false;
       }
       if (h.start < 0 || h.end > videoDuration + 15) {
-        addJobLog(jobId, `Discarding out-of-bounds clip "${h.title}" (${h.start}s-${h.end}s)`);
+        logJob(jobId, `Discarding out-of-bounds clip "${h.title}" (${h.start}s-${h.end}s)`);
         return false;
       }
       return true;
@@ -509,7 +551,7 @@ export async function POST(request: Request) {
         if (clip.end - clip.start > prev.end - prev.start) {
           deduped[deduped.length - 1] = clip;
         }
-        addJobLog(jobId, `De-duplicated overlap: Keeping longer clip between "${prev.title}" and "${clip.title}"`);
+        logJob(jobId, `De-duplicated overlap: Keeping longer clip between "${prev.title}" and "${clip.title}"`);
       } else {
         deduped.push(clip);
       }
@@ -517,20 +559,20 @@ export async function POST(request: Request) {
 
     highlights = deduped;
 
-    addJobLog(jobId, `Analysis complete. Found ${highlights.length} premium highlights:`);
+    logJob(jobId, `Analysis complete. Found ${highlights.length} premium highlights:`);
     highlights.forEach((h, i) =>
-      addJobLog(jobId, `  [Clip ${i + 1}] [${h.type?.toUpperCase()}] "${h.title}" (${h.start}s – ${h.end}s, dur: ${h.end - h.start}s)`)
+      logJob(jobId, `  [Clip ${i + 1}] [${h.type?.toUpperCase()}] "${h.title}" (${h.start}s – ${h.end}s, dur: ${h.end - h.start}s)`)
     );
 
     // 14. Auto-merge if requested
     let videoUrl = '';
     if (autoMerge && highlights.length > 0) {
-      addJobLog(jobId, `Auto-Merge active. Handing off to keyframe-accurate FFmpeg process...`);
+      logJob(jobId, `Auto-Merge active. Handing off to keyframe-accurate FFmpeg process...`);
       videoUrl = await mergeClips(url, highlights, jobId, padding, {
         ffmpeg: binStatus.ffmpeg,
         ytDlp: binStatus.ytDlp,
       });
-      addJobLog(jobId, `Stitch and merge completed successfully! Merged clip URL: ${videoUrl}`);
+      logJob(jobId, `Stitch and merge completed successfully! Merged clip URL: ${videoUrl}`);
     }
 
     return NextResponse.json({
@@ -545,7 +587,7 @@ export async function POST(request: Request) {
       videoUrl,
     });
   } catch (error: any) {
-    addJobLog(jobId, `FATAL ERROR during analysis: ${error.message || error}`);
+    logJob(jobId, `FATAL ERROR during analysis: ${error.message || error}`);
     console.error('Analysis error:', error);
     return NextResponse.json({ error: error.message || 'Failed to analyze video' }, { status: 500 });
   } finally {
@@ -553,7 +595,7 @@ export async function POST(request: Request) {
     if (tempAudioPath && fs.existsSync(tempAudioPath)) {
       try {
         fs.unlinkSync(tempAudioPath);
-        addJobLog(jobId, `Cleaned up local temporary audio file.`);
+        logJob(jobId, `Cleaned up local temporary audio file.`);
       } catch (e) {
         console.error('Failed to delete temp audio:', e);
       }
@@ -564,10 +606,13 @@ export async function POST(request: Request) {
       try {
         const ai = new GoogleGenAI({ apiKey: apiKeyToUse });
         await ai.files.delete({ name: uploadedFileName });
-        addJobLog(jobId, `Cleaned up Gemini server-side file cache.`);
+        logJob(jobId, `Cleaned up Gemini server-side file cache.`);
       } catch (e) {
         console.error('Failed to delete Gemini file:', e);
       }
     }
   }
 }
+
+
+

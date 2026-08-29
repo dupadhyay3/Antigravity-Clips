@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { getJobLogs } from '@/lib/log-manager';
 
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
@@ -8,9 +9,7 @@ export async function GET(request: Request) {
     return NextResponse.json({ error: 'Job ID is required' }, { status: 400 });
   }
 
-  // Retrieve logs from global store (persists across requests)
-  const globalLogStore = (global as any).logStore || {};
-  const logs = globalLogStore[jobId] || [];
+  const logs = getJobLogs(jobId);
 
   return NextResponse.json({ logs });
 }
