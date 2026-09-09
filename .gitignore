@@ -39,3 +39,9 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+
+#misc folders/file(s)
+temp/*
+public/output/*
+dev.log

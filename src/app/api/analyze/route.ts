@@ -10,6 +10,36 @@ import { GoogleGenAI } from '@google/genai';
 const TEMP_DIR = path.join(process.cwd(), 'temp');
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Retry helper for transient network failures (ECONNRESET, rate limits, etc.)
+// ─────────────────────────────────────────────────────────────────────────────
+async function withRetry<T>(
+  fn: () => Promise<T>,
+  label: string,
+  maxRetries = 3
+): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    try {
+      return await fn();
+    } catch (err: unknown) {
+      lastError = err;
+      const isRetryable =
+        err instanceof Error &&
+        (err.message.includes('ECONNRESET') ||
+          err.message.includes('ETIMEDOUT') ||
+          err.message.includes('socket hang up') ||
+          err.message.includes('429') || // rate limit
+          err.message.includes('fetch failed'));
+      if (!isRetryable || attempt === maxRetries) throw err;
+      const backoffMs = 2000 * attempt; // 2s, 4s, 6s
+      console.log(`[Retry ${attempt}/${maxRetries}] ${label}: ${(err as Error).message}. Retrying in ${backoffMs}ms...`);
+      await new Promise((r) => setTimeout(r, backoffMs));
+    }
+  }
+  throw lastError;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Build the gaming highlight prompt based on game mode
 // ─────────────────────────────────────────────────────────────────────────────
 function buildGamingPrompt(
@@ -17,16 +47,31 @@ function buildGamingPrompt(
   maxClips: number,
   gameMode: string,
   minClipDuration: number,
-  customPrompt?: string
+  customPrompt?: string,
+  chunkOffsetSecs?: number,
+  chunkDurationSecs?: number
 ): string {
   const durationMins = Math.floor(totalDurationSecs / 60);
   const durationRemSecs = Math.floor(totalDurationSecs % 60);
+
+  // Chunked analysis anchor — tells the model exactly where this audio slice sits
+  const chunkAnchor =
+    chunkOffsetSecs !== undefined && chunkDurationSecs !== undefined
+      ? `════════════════════════════════════════════
+⚠️  TIMESTAMP BASE — READ THIS FIRST:
+════════════════════════════════════════════
+• This audio is a SLICE of a longer video. It starts at exactly ${Math.floor(chunkOffsetSecs / 60)} min ${Math.floor(chunkOffsetSecs % 60)} sec (= ${chunkOffsetSecs} seconds) into the FULL video, and is ${chunkDurationSecs} seconds long.
+• Report all "start" and "end" as seconds RELATIVE TO THIS AUDIO SLICE (0 to ${chunkDurationSecs}), NOT the full video.
+• Example: a moment 2 minutes into this slice → start = 120. The system adds the ${chunkOffsetSecs}s offset automatically.
+
+`
+      : '';
 
   // If user has a custom prompt, inject it with timestamp rules appended
   if (customPrompt && customPrompt.trim()) {
     return `${customPrompt.trim()}
 
-The audio is ${durationMins} minutes ${durationRemSecs} seconds long (${totalDurationSecs} seconds total).
+${chunkAnchor}The audio is ${durationMins} minutes ${durationRemSecs} seconds long (${totalDurationSecs} seconds total).
 
 CRITICAL TIMESTAMP RULES:
 - "start" and "end" MUST be whole INTEGER SECONDS from the start of the video.
@@ -58,7 +103,7 @@ Valid types: clutch, multikill, movement, funny, skill, battle, hype, other`;
 
   return `You are a WORLD-CLASS gaming highlight reel editor. Analyze this ${gameModeContext} audio and extract the ABSOLUTE BEST moments for a viral highlight reel.
 
-Audio duration: ${durationMins} minutes ${durationRemSecs} seconds (${totalDurationSecs} total seconds).
+${chunkAnchor}Audio duration: ${durationMins} minutes ${durationRemSecs} seconds (${totalDurationSecs} total seconds).
 
 ════════════════════════════════════════════
 🎯 PRIORITY HIGHLIGHT TYPES — SCAN ALL OF THESE:
@@ -315,38 +360,10 @@ export async function POST(request: Request) {
     const audioSizeMB = (fs.statSync(tempAudioPath).size / 1024 / 1024).toFixed(2);
     logJob(jobId, `Audio download finished. File size: ${audioSizeMB} MB`);
 
-    // 6. Upload to Gemini Files API
-    logJob(jobId, `Uploading audio track to Google Gemini Files API...`);
-    const ai = new GoogleGenAI({ apiKey: apiKeyToUse });
-
-    const uploadResult = await ai.files.upload({
-      file: tempAudioPath,
-      config: { mimeType: 'audio/mp3' },
-    });
-    uploadedFileName = uploadResult.name || '';
-    logJob(jobId, `File uploaded to Gemini successfully: ${uploadedFileName}`);
-
-    // 7. Wait for file to become ACTIVE
-    logJob(jobId, `Waiting for Gemini media processor to index the audio file...`);
-    let fileState = await ai.files.get({ name: uploadedFileName });
-    let attempts = 0;
-    while (fileState.state === 'PROCESSING' && attempts < 20) {
-      logJob(jobId, `Audio file status is PROCESSING. Waiting 2 seconds (attempt ${attempts + 1}/20)...`);
-      await new Promise((r) => setTimeout(r, 2000));
-      fileState = await ai.files.get({ name: uploadedFileName });
-      attempts++;
-    }
-
-    if (fileState.state !== 'ACTIVE') {
-      throw new Error(`Gemini file processing failed — state: ${fileState.state}`);
-    }
-    logJob(jobId, `Audio is ACTIVE and ready for analysis.`);
-
-    // 8. Build prompt and run analysis
-    // Determine dynamic minimum clip duration and max clips based on video length
+    // 6. Determine dynamic minimum clip duration and max clips based on video length
     let minClipDuration = 25;
     let clampedMaxClips = Math.max(5, Math.min(25, maxClips));
-    
+
     if (videoDuration < 60) {
       minClipDuration = 8;
       clampedMaxClips = Math.max(1, Math.min(maxClips, Math.floor(videoDuration / 10)));
@@ -358,66 +375,13 @@ export async function POST(request: Request) {
       clampedMaxClips = Math.max(3, Math.min(maxClips, Math.floor(videoDuration / 30)));
     }
 
-    const aiPrompt = buildGamingPrompt(videoDuration, clampedMaxClips, gameMode, minClipDuration, prompt);
-
-    let aiResponse;
-    try {
-      logJob(jobId, `Sending audio analysis request to gemini-3.5-flash (clampedMaxClips=${clampedMaxClips}, gameMode=${gameMode}, minClipDuration=${minClipDuration}s)...`);
-      aiResponse = await ai.models.generateContent({
-        model: 'gemini-3.5-flash',
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              {
-                fileData: {
-                  fileUri: uploadResult.uri,
-                  mimeType: uploadResult.mimeType || 'audio/mp3',
-                },
-              },
-              { text: aiPrompt },
-            ],
-          },
-        ],
-        config: {
-          responseMimeType: 'application/json',
-          thinkingConfig: {
-            thinkingBudget: 8000,
-          },
-        },
-      });
-    } catch (err: any) {
-      logJob(jobId, `gemini-3.5-flash is not available or failed (${err.message || err}). Falling back to gemini-2.5-flash...`);
-      aiResponse = await ai.models.generateContent({
-        model: 'gemini-2.5-flash',
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              {
-                fileData: {
-                  fileUri: uploadResult.uri,
-                  mimeType: uploadResult.mimeType || 'audio/mp3',
-                },
-              },
-              { text: aiPrompt },
-            ],
-          },
-        ],
-        config: {
-          responseMimeType: 'application/json',
-          thinkingConfig: {
-            thinkingBudget: 8000,
-          },
-        },
-      });
-    }
-
-    const responseText = aiResponse.text || '[]';
-    logJob(jobId, `Gemini analysis finished. Parsing raw response...`);
-
-    // 9. Parse JSON response
+    // 7. Chunked AI analysis — split long audio into 10-minute slices with 30s overlap.
+    //    LLMs localize timestamps accurately within short windows but drift badly on
+    //    hour-long audio. Each chunk gets an explicit offset anchor in the prompt.
+    const CHUNK_SECS = 600;
+    const OVERLAP_SECS = 30;
     type Highlight = { start: number; end: number; title: string; reason: string; type: string };
+    const ai = new GoogleGenAI({ apiKey: apiKeyToUse });
     let highlights: Highlight[] = [];
 
     const tryParseHighlights = (rawText: string): Highlight[] => {
@@ -437,26 +401,179 @@ export async function POST(request: Request) {
       return [];
     };
 
-    highlights = tryParseHighlights(responseText);
-    
-    if (highlights.length === 0) {
-      logJob(jobId, `Direct JSON parse failed or returned empty list. Extracting array contents using regex...`);
-      const match =
-        responseText.match(/```json([\s\S]*?)```/) ||
-        responseText.match(/```([\s\S]*?)```/) ||
-        responseText.match(/(\[[\s\S]*?\])/) ||
-        responseText.match(/(\{[\s\S]*?\})/);
-        
-      if (match) {
-        const raw = (match[1] ?? match[0]).trim();
-        highlights = tryParseHighlights(raw);
+    const parseWithRegex = (responseText: string): Highlight[] => {
+      let result = tryParseHighlights(responseText);
+      if (result.length === 0) {
+        const match =
+          responseText.match(/```json([\s\S]*?)```/) ||
+          responseText.match(/```([\s\S]*?)```/) ||
+          responseText.match(/(\[[\s\S]*?\])/) ||
+          responseText.match(/(\{[\s\S]*?\})/);
+        if (match) {
+          result = tryParseHighlights((match[1] ?? match[0]).trim());
+        }
+      }
+      return result;
+    };
+
+    // Split audio into chunk files with ffmpeg (fast seek + re-encode at low bitrate)
+    const chunkFiles: string[] = [];
+    const chunkStarts: number[] = [];
+    const numChunks = Math.max(1, Math.ceil(videoDuration / CHUNK_SECS));
+
+    if (numChunks === 1) {
+      // Short video — analyze the full audio as a single chunk, no splitting needed
+      chunkFiles.push(tempAudioPath);
+      chunkStarts.push(0);
+      logJob(jobId, `Short video (${videoDuration}s) — single-chunk analysis.`);
+    } else {
+      logJob(jobId, `Splitting ${Math.floor(videoDuration / 60)}-minute audio into ${numChunks} × 10-minute chunks for accurate AI timestamp localization...`);
+      for (let i = 0; i < numChunks; i++) {
+        const chunkStart = i * CHUNK_SECS;
+        const chunkLen = Math.min(CHUNK_SECS + (i < numChunks - 1 ? OVERLAP_SECS : 0), videoDuration - chunkStart);
+        if (chunkLen <= 0) break;
+
+        const chunkPath = path.join(TEMP_DIR, `${jobId}_chunk_${i}.mp3`);
+        logJob(jobId, `Extracting chunk ${i + 1}/${numChunks}: ${chunkStart}s – ${chunkStart + chunkLen}s`);
+        await runBinary(binStatus.ffmpeg, [
+          '-y',
+          '-ss', chunkStart.toFixed(1),
+          '-t', chunkLen.toFixed(1),
+          '-i', tempAudioPath,
+          '-ac', '1',
+          '-ar', '16000',
+          '-b:a', '64k',
+          chunkPath,
+        ]);
+
+        if (!fs.existsSync(chunkPath) || fs.statSync(chunkPath).size === 0) {
+          throw new Error(`Failed to extract audio chunk ${i + 1}`);
+        }
+        chunkFiles.push(chunkPath);
+        chunkStarts.push(chunkStart);
+      }
+      logJob(jobId, `Prepared ${chunkFiles.length} audio chunks.`);
+    }
+
+    const perChunkClips = numChunks === 1
+      ? clampedMaxClips
+      : Math.max(3, Math.ceil(clampedMaxClips / numChunks) + 2);
+
+    // 8. Upload & analyze each chunk sequentially
+    for (let i = 0; i < chunkFiles.length; i++) {
+      const chunkPath = chunkFiles[i];
+      const chunkStart = chunkStarts[i];
+      const chunkDur = fs.existsSync(chunkPath)
+        ? Math.min(CHUNK_SECS + OVERLAP_SECS, videoDuration - chunkStart)
+        : CHUNK_SECS;
+
+      logJob(jobId, `[Chunk ${i + 1}/${chunkFiles.length}] Uploading to Gemini (covers ${chunkStart}s – ${chunkStart + chunkDur}s of video)...`);
+
+      const uploadResult = await withRetry(
+        () => ai.files.upload({ file: chunkPath, config: { mimeType: 'audio/mp3' } }),
+        `Chunk ${i + 1} upload`
+      );
+      uploadedFileName = uploadResult.name || '';
+
+      // Wait for ACTIVE
+      let fileState = await ai.files.get({ name: uploadedFileName });
+      let attempts = 0;
+      while (fileState.state === 'PROCESSING' && attempts < 20) {
+        logJob(jobId, `[Chunk ${i + 1}] Audio status is PROCESSING. Waiting 2s (attempt ${attempts + 1}/20)...`);
+        await new Promise((r) => setTimeout(r, 2000));
+        fileState = await ai.files.get({ name: uploadedFileName });
+        attempts++;
+      }
+      if (fileState.state !== 'ACTIVE') {
+        throw new Error(`Gemini file processing failed for chunk ${i + 1} — state: ${fileState.state}`);
+      }
+
+      const aiPrompt = buildGamingPrompt(
+        chunkDur,
+        perChunkClips,
+        gameMode,
+        minClipDuration,
+        prompt,
+        numChunks > 1 ? chunkStart : undefined,
+        numChunks > 1 ? chunkDur : undefined
+      );
+
+      let aiResponse;
+      const makeRequest = (model: string) =>
+        ai.models.generateContent({
+          model,
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  fileData: {
+                    fileUri: uploadResult.uri,
+                    mimeType: uploadResult.mimeType || 'audio/mp3',
+                  },
+                },
+                { text: aiPrompt },
+              ],
+            },
+          ],
+          config: {
+            responseMimeType: 'application/json',
+            thinkingConfig: {
+              thinkingBudget: 8000,
+            },
+          },
+        });
+
+      try {
+        logJob(jobId, `[Chunk ${i + 1}/${chunkFiles.length}] Analyzing with gemini-3.5-flash...`);
+        aiResponse = await withRetry(() => makeRequest('gemini-3.5-flash'), `Chunk ${i + 1} gemini-3.5-flash`);
+      } catch (err: any) {
+        logJob(jobId, `[Chunk ${i + 1}] gemini-3.5-flash failed (${err.message || err}). Falling back to gemini-2.5-flash...`);
+        aiResponse = await withRetry(() => makeRequest('gemini-2.5-flash'), `Chunk ${i + 1} gemini-2.5-flash`);
+      }
+
+      const responseText = aiResponse.text || '[]';
+      const chunkHighlights = parseWithRegex(responseText);
+      logJob(jobId, `[Chunk ${i + 1}] Parsed ${chunkHighlights.length} highlights.`);
+
+      // Convert chunk-relative timestamps to absolute video timestamps
+      for (const h of chunkHighlights) {
+        highlights.push({
+          ...h,
+          start: h.start + chunkStart,
+          end: h.end + chunkStart,
+        });
+      }
+
+      // Cleanup Gemini file for this chunk immediately to save quota
+      try {
+        await ai.files.delete({ name: uploadedFileName });
+      } catch (e) {
+        console.error(`Failed to delete chunk ${i} Gemini file:`, e);
+      }
+      uploadedFileName = '';
+
+      // Small delay between chunks to stay within rate limits
+      if (i < chunkFiles.length - 1) {
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+    }
+
+    // Cleanup chunk files (keep original temp audio for finally-block cleanup)
+    for (const chunkPath of chunkFiles) {
+      if (chunkPath !== tempAudioPath && fs.existsSync(chunkPath)) {
+        try {
+          fs.unlinkSync(chunkPath);
+        } catch (e) {
+          console.error(`Failed to delete chunk file ${chunkPath}:`, e);
+        }
       }
     }
 
     if (highlights.length === 0) {
-      logJob(jobId, `WARNING: Gemini returned 0 highlights. Raw response output: "${responseText.substring(0, 500)}"`);
+      logJob(jobId, `WARNING: Gemini returned 0 highlights across all chunks.`);
     } else {
-      logJob(jobId, `Successfully parsed ${highlights.length} highlights from AI.`);
+      logJob(jobId, `Aggregated ${highlights.length} raw highlights from ${chunkFiles.length} chunk(s).`);
     }
 
     // 10. Auto-fix timestamp units if AI returned minutes instead of seconds
