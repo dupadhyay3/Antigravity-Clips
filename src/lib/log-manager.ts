@@ -8,7 +8,8 @@ const JOB_TTL_MS = 30 * 60 * 1000;      // 30 minutes — job logs expire
 const CLEANUP_INTERVAL_MS = 5 * 60 * 1000; // Run cleanup every 5 minutes
 
 interface JobLogEntry {
-  logs: string[];
+  logs: Array<{ seq: number; text: string }>;
+  nextSeq: number; // monotonically increasing sequence number, never trimmed
   createdAt: number;
   lastAccessed: number;
 }
@@ -62,19 +63,23 @@ function cleanupOldJobs() {
 export function logJob(jobId: string, message: string) {
   const store = getStore();
   if (!store[jobId]) {
-    store[jobId] = { logs: [], createdAt: Date.now(), lastAccessed: Date.now() };
+    store[jobId] = {
+      logs: [],
+      nextSeq: 1,
+      createdAt: Date.now(),
+      lastAccessed: Date.now(),
+    };
   }
 
   const entry = store[jobId];
   entry.lastAccessed = Date.now();
 
-  const timestamp = new Date().toLocaleTimeString();
-  const formatted = `[${timestamp}] ${message}`;
-  entry.logs.push(formatted);
+  const formatted = `[${new Date().toLocaleTimeString()}] ${message}`;
+  entry.logs.push({ seq: entry.nextSeq++, text: formatted });
 
-  // Cap at max size — drop oldest half when exceeded
+  // Cap at max size — drop oldest entries (sequence numbers stay stable)
   if (entry.logs.length > MAX_LOGS_PER_JOB) {
-    entry.logs = entry.logs.slice(-Math.floor(MAX_LOGS_PER_JOB / 2));
+    entry.logs = entry.logs.slice(-MAX_LOGS_PER_JOB);
   }
 
   console.log(`[Job ${jobId}] ${message}`);
@@ -91,7 +96,26 @@ export function getJobLogs(jobId: string): string[] {
     return [];
   }
   entry.lastAccessed = Date.now(); // Refresh TTL on access
-  return entry.logs;
+  return entry.logs.map((l) => l.text);
+}
+
+/**
+ * Get only the logs emitted after a given sequence number (inclusive-exclusive).
+ * Returns the new log lines plus the latest sequence number, enabling
+ * incremental polling without re-sending already-seen logs.
+ */
+export function getJobLogsSince(
+  jobId: string,
+  since: number
+): { logs: string[]; lastSeq: number } {
+  const store = getStore();
+  const entry = store[jobId];
+  if (!entry) {
+    return { logs: [], lastSeq: 0 };
+  }
+  entry.lastAccessed = Date.now();
+  const logs = entry.logs.filter((l) => l.seq > since).map((l) => l.text);
+  return { logs, lastSeq: entry.nextSeq - 1 };
 }
 
 /**

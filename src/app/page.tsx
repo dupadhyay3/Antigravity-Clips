@@ -151,11 +151,13 @@ export default function Dashboard() {
   const loadingTimerRef = useRef<NodeJS.Timeout | null>(null);
   const pollingIntervalRef = useRef<NodeJS.Timeout | null>(null);
   const logTerminalEndRef = useRef<HTMLDivElement | null>(null);
+  const logsRef = useRef<string[]>([]);
+  const lastSeqRef = useRef<number>(0);
 
   // Auto-scroll log terminal when new logs arrive
   useEffect(() => {
     if (logTerminalEndRef.current) {
-      logTerminalEndRef.current.scrollIntoView({ behavior: 'smooth' });
+      logTerminalEndRef.current.scrollIntoView({ behavior: 'auto' });
     }
   }, [jobLogs]);
 
@@ -172,26 +174,33 @@ export default function Dashboard() {
     if (pollingIntervalRef.current) {
       clearInterval(pollingIntervalRef.current);
     }
+    logsRef.current = [];
+    lastSeqRef.current = 0;
     setJobLogs([]);
     pollingIntervalRef.current = setInterval(async () => {
       try {
-        const res = await fetch(`/api/logs?jobId=${targetJobId}`);
+        const res = await fetch(`/api/logs?jobId=${targetJobId}&since=${lastSeqRef.current}`);
         const data = await res.json();
-        if (data.logs) {
-          setJobLogs(data.logs);
-          const { step, progress } = determineProgressFromLogs(data.logs, autoMerge || isMergeJob);
-          
-          setStatusStep(prev => {
-            if (prev === 'completed' || prev === 'done_analysis' || prev === 'error' || prev === 'idle') {
-              return prev;
-            }
-            return step as any;
-          });
-          setProgressPercent(prev => {
-            if (prev >= 100) return prev;
-            return progress;
-          });
+        if (Array.isArray(data.logs) && data.logs.length > 0) {
+          logsRef.current = [...logsRef.current, ...data.logs];
+          lastSeqRef.current =
+            typeof data.lastSeq === 'number'
+              ? data.lastSeq
+              : lastSeqRef.current + data.logs.length;
+          setJobLogs(logsRef.current);
         }
+        const { step, progress } = determineProgressFromLogs(logsRef.current, autoMerge || isMergeJob);
+
+        setStatusStep(prev => {
+          if (prev === 'completed' || prev === 'done_analysis' || prev === 'error' || prev === 'idle') {
+            return prev;
+          }
+          return step as any;
+        });
+        setProgressPercent(prev => {
+          if (prev >= 100) return prev;
+          return progress;
+        });
       } catch (err) {
         console.error('Failed to poll logs:', err);
       }
@@ -203,6 +212,23 @@ export default function Dashboard() {
       clearInterval(pollingIntervalRef.current);
       pollingIntervalRef.current = null;
     }
+  };
+
+  // Reset all workflow state back to the initial idle screen
+  const resetState = () => {
+    stopPollingLogs();
+    setStatusStep('idle');
+    setProgressPercent(0);
+    setStatusError('');
+    setJobLogs([]);
+    logsRef.current = [];
+    lastSeqRef.current = 0;
+    setJobId('');
+    setVideoMeta(null);
+    setHighlights([]);
+    setActivePreviewClip(null);
+    setMergedVideoUrl('');
+    setEditingIndex(null);
   };
 
   // 1. Initial Load: Check binaries and load API Key
@@ -795,7 +821,7 @@ export default function Dashboard() {
               </p>
             </div>
             <div style={{ display: 'flex', gap: '12px' }}>
-              <button onClick={() => setStatusStep('idle')} className="btn btn-secondary">
+              <button onClick={resetState} className="btn btn-secondary">
                 Go Back
               </button>
               <button onClick={handleAnalyze} className="btn btn-primary">
@@ -848,7 +874,7 @@ export default function Dashboard() {
                           Edit Clips
                         </button>
                       </div>
-                      <button onClick={() => { setStatusStep('idle'); setVideoMeta(null); setHighlights([]); setMergedVideoUrl(''); }} className="btn btn-secondary" style={{ padding: '10px 16px', fontSize: '0.85rem' }}>
+                      <button onClick={resetState} className="btn btn-secondary" style={{ padding: '10px 16px', fontSize: '0.85rem' }}>
                         Start New Video
                       </button>
                     </div>

@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getJobLogs } from '@/lib/log-manager';
+import { getJobLogsSince } from '@/lib/log-manager';
 
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
@@ -9,7 +9,9 @@ export async function GET(request: Request) {
     return NextResponse.json({ error: 'Job ID is required' }, { status: 400 });
   }
 
-  const logs = getJobLogs(jobId);
+  // `since` lets clients poll incrementally and only receive new logs
+  const since = parseInt(searchParams.get('since') ?? '0', 10) || 0;
+  const { logs, lastSeq } = getJobLogsSince(jobId, since);
 
-  return NextResponse.json({ logs });
+  return NextResponse.json({ logs, lastSeq });
 }

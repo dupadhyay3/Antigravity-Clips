@@ -5,6 +5,7 @@ import { getBinariesStatus } from '@/lib/bin-manager';
 import { runBinary } from '@/lib/cmd-runner';
 import { mergeClips } from '@/lib/video-processor';
 import { logJob } from '@/lib/log-manager';
+import { mapWithConcurrency } from '@/lib/concurrency';
 import { GoogleGenAI } from '@google/genai';
 
 const TEMP_DIR = path.join(process.cwd(), 'temp');
@@ -239,7 +240,7 @@ FINAL REMINDER: start/end are INTEGERS in SECONDS. Find at least ${maxClips} cli
 // ─────────────────────────────────────────────────────────────────────────────
 export async function POST(request: Request) {
   let tempAudioPath = '';
-  let uploadedFileName = '';
+  const uploadedFileNames: string[] = [];
   let apiKeyToUse = '';
   let jobId = '';
 
@@ -459,33 +460,60 @@ export async function POST(request: Request) {
       ? clampedMaxClips
       : Math.max(3, Math.ceil(clampedMaxClips / numChunks) + 2);
 
-    // 8. Upload & analyze each chunk sequentially
-    for (let i = 0; i < chunkFiles.length; i++) {
-      const chunkPath = chunkFiles[i];
-      const chunkStart = chunkStarts[i];
+    // 8. Upload & analyze chunks concurrently (bounded to respect rate limits)
+    const ANALYSIS_CONCURRENCY = 3;
+
+    const generateChunkHighlights = (
+      model: string,
+      fileUri: string | undefined,
+      mimeType: string,
+      aiPrompt: string
+    ) =>
+      ai.models.generateContent({
+        model,
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              { fileData: { fileUri, mimeType: mimeType || 'audio/mp3' } },
+              { text: aiPrompt },
+            ],
+          },
+        ],
+        config: {
+          responseMimeType: 'application/json',
+          thinkingConfig: {
+            thinkingBudget: 8000,
+          },
+        },
+      });
+
+    const analyzeChunk = async (chunkPath: string, index: number) => {
+      const chunkStart = chunkStarts[index];
       const chunkDur = fs.existsSync(chunkPath)
         ? Math.min(CHUNK_SECS + OVERLAP_SECS, videoDuration - chunkStart)
         : CHUNK_SECS;
 
-      logJob(jobId, `[Chunk ${i + 1}/${chunkFiles.length}] Uploading to Gemini (covers ${chunkStart}s – ${chunkStart + chunkDur}s of video)...`);
+      logJob(jobId, `[Chunk ${index + 1}/${chunkFiles.length}] Uploading to Gemini (covers ${chunkStart}s – ${chunkStart + chunkDur}s of video)...`);
 
       const uploadResult = await withRetry(
         () => ai.files.upload({ file: chunkPath, config: { mimeType: 'audio/mp3' } }),
-        `Chunk ${i + 1} upload`
+        `Chunk ${index + 1} upload`
       );
-      uploadedFileName = uploadResult.name || '';
+      const name = uploadResult.name || '';
+      if (name) uploadedFileNames.push(name);
 
       // Wait for ACTIVE
-      let fileState = await ai.files.get({ name: uploadedFileName });
+      let fileState = await ai.files.get({ name });
       let attempts = 0;
       while (fileState.state === 'PROCESSING' && attempts < 20) {
-        logJob(jobId, `[Chunk ${i + 1}] Audio status is PROCESSING. Waiting 2s (attempt ${attempts + 1}/20)...`);
+        logJob(jobId, `[Chunk ${index + 1}] Audio status is PROCESSING. Waiting 2s (attempt ${attempts + 1}/20)...`);
         await new Promise((r) => setTimeout(r, 2000));
-        fileState = await ai.files.get({ name: uploadedFileName });
+        fileState = await ai.files.get({ name });
         attempts++;
       }
       if (fileState.state !== 'ACTIVE') {
-        throw new Error(`Gemini file processing failed for chunk ${i + 1} — state: ${fileState.state}`);
+        throw new Error(`Gemini file processing failed for chunk ${index + 1} — state: ${fileState.state}`);
       }
 
       const aiPrompt = buildGamingPrompt(
@@ -499,63 +527,44 @@ export async function POST(request: Request) {
       );
 
       let aiResponse;
-      const makeRequest = (model: string) =>
-        ai.models.generateContent({
-          model,
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                {
-                  fileData: {
-                    fileUri: uploadResult.uri,
-                    mimeType: uploadResult.mimeType || 'audio/mp3',
-                  },
-                },
-                { text: aiPrompt },
-              ],
-            },
-          ],
-          config: {
-            responseMimeType: 'application/json',
-            thinkingConfig: {
-              thinkingBudget: 8000,
-            },
-          },
-        });
-
       try {
-        logJob(jobId, `[Chunk ${i + 1}/${chunkFiles.length}] Analyzing with gemini-3.5-flash...`);
-        aiResponse = await withRetry(() => makeRequest('gemini-3.5-flash'), `Chunk ${i + 1} gemini-3.5-flash`);
+        logJob(jobId, `[Chunk ${index + 1}/${chunkFiles.length}] Analyzing with gemini-3.5-flash...`);
+        aiResponse = await withRetry(
+          () => generateChunkHighlights('gemini-3.5-flash', uploadResult.uri, uploadResult.mimeType || 'audio/mp3', aiPrompt),
+          `Chunk ${index + 1} gemini-3.5-flash`
+        );
       } catch (err: any) {
-        logJob(jobId, `[Chunk ${i + 1}] gemini-3.5-flash failed (${err.message || err}). Falling back to gemini-2.5-flash...`);
-        aiResponse = await withRetry(() => makeRequest('gemini-2.5-flash'), `Chunk ${i + 1} gemini-2.5-flash`);
+        logJob(jobId, `[Chunk ${index + 1}] gemini-3.5-flash failed (${err.message || err}). Falling back to gemini-2.5-flash...`);
+        aiResponse = await withRetry(
+          () => generateChunkHighlights('gemini-2.5-flash', uploadResult.uri, uploadResult.mimeType || 'audio/mp3', aiPrompt),
+          `Chunk ${index + 1} gemini-2.5-flash`
+        );
       }
 
       const responseText = aiResponse.text || '[]';
       const chunkHighlights = parseWithRegex(responseText);
-      logJob(jobId, `[Chunk ${i + 1}] Parsed ${chunkHighlights.length} highlights.`);
+      logJob(jobId, `[Chunk ${index + 1}] Parsed ${chunkHighlights.length} highlights.`);
 
-      // Convert chunk-relative timestamps to absolute video timestamps
+      // Cleanup Gemini file for this chunk immediately to save quota
+      try {
+        await ai.files.delete({ name });
+      } catch (e) {
+        console.error(`Failed to delete chunk ${index} Gemini file:`, e);
+      }
+
+      return { chunkStart, chunkHighlights };
+    };
+
+    const analyzedChunks = await mapWithConcurrency(chunkFiles, ANALYSIS_CONCURRENCY, analyzeChunk);
+
+    // Convert chunk-relative timestamps to absolute video timestamps (in chunk order)
+    for (const { chunkStart, chunkHighlights } of analyzedChunks) {
       for (const h of chunkHighlights) {
         highlights.push({
           ...h,
           start: h.start + chunkStart,
           end: h.end + chunkStart,
         });
-      }
-
-      // Cleanup Gemini file for this chunk immediately to save quota
-      try {
-        await ai.files.delete({ name: uploadedFileName });
-      } catch (e) {
-        console.error(`Failed to delete chunk ${i} Gemini file:`, e);
-      }
-      uploadedFileName = '';
-
-      // Small delay between chunks to stay within rate limits
-      if (i < chunkFiles.length - 1) {
-        await new Promise((r) => setTimeout(r, 1500));
       }
     }
 
@@ -718,11 +727,18 @@ export async function POST(request: Request) {
       }
     }
 
-    // Cleanup Gemini uploaded file
-    if (uploadedFileName && apiKeyToUse) {
+    // Cleanup any remaining Gemini uploaded files (safety net)
+    if (uploadedFileNames.length > 0 && apiKeyToUse) {
       try {
         const ai = new GoogleGenAI({ apiKey: apiKeyToUse });
-        await ai.files.delete({ name: uploadedFileName });
+        const uniqueNames = [...new Set(uploadedFileNames)];
+        for (const name of uniqueNames) {
+          try {
+            await ai.files.delete({ name });
+          } catch (e) {
+            console.error('Failed to delete Gemini file:', e);
+          }
+        }
         logJob(jobId, `Cleaned up Gemini server-side file cache.`);
       } catch (e) {
         console.error('Failed to delete Gemini file:', e);

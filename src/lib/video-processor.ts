@@ -2,9 +2,13 @@ import path from 'path';
 import fs from 'fs';
 import { runBinary } from '@/lib/cmd-runner';
 import { logJob } from '@/lib/log-manager';
+import { mapWithConcurrency } from '@/lib/concurrency';
 
 const TEMP_DIR = path.join(process.cwd(), 'temp');
 const PUBLIC_OUTPUT_DIR = path.join(process.cwd(), 'public', 'output');
+
+const EXTRACT_PRECISE = false; // Keyframe stream copy (instant, zero quality loss). Set true only for frame-perfect cuts (slow, re-encodes)
+const EXTRACTION_CONCURRENCY = 4; // number of clips to cut in parallel
 
 export async function mergeClips(
   url: string,
@@ -17,17 +21,55 @@ export async function mergeClips(
   let manifestPath = '';
   const fullVideoPath = path.join(TEMP_DIR, `${jobId}_full.mp4`);
 
-  try {
-    // Setup directories
-    if (!fs.existsSync(TEMP_DIR)) {
-      fs.mkdirSync(TEMP_DIR, { recursive: true });
-    }
-    if (!fs.existsSync(PUBLIC_OUTPUT_DIR)) {
-      fs.mkdirSync(PUBLIC_OUTPUT_DIR, { recursive: true });
-    }
+  // Setup directories
+  if (!fs.existsSync(TEMP_DIR)) {
+    fs.mkdirSync(TEMP_DIR, { recursive: true });
+  }
+  if (!fs.existsSync(PUBLIC_OUTPUT_DIR)) {
+    fs.mkdirSync(PUBLIC_OUTPUT_DIR, { recursive: true });
+  }
 
+  const outputFilename = `${jobId}_highlight.mp4`;
+  const finalOutputPath = path.join(PUBLIC_OUTPUT_DIR, outputFilename);
+
+  const paddedRanges = highlights.map((h) => ({
+    start: Math.max(0, h.start - padding),
+    end: Math.max(h.start - padding + 1, h.end + padding),
+  }));
+
+  // ── Primary path: download ONLY the needed ranges directly via yt-dlp ──
+  //    Avoids downloading the entire full-length video, saving bandwidth & time.
+  try {
+    logJob(jobId, `Downloading ${highlights.length} selected ranges directly (skipping full-video download)...`);
+
+    const sectionArgs = paddedRanges.flatMap((r) => [
+      '--download-sections',
+      `*${Math.floor(r.start)}-${Math.ceil(r.end)}`,
+    ]);
+
+    await runBinary(binStatus.ytDlp, [
+      '-f', 'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best[ext=mp4]/best',
+      '--ffmpeg-location', binStatus.ffmpeg,
+      '--no-playlist',
+      '--js-runtimes', 'node',
+      ...sectionArgs,
+      '-o', finalOutputPath,
+      url,
+    ]);
+
+    if (fs.existsSync(finalOutputPath) && fs.statSync(finalOutputPath).size > 0) {
+      logJob(jobId, `Merged highlight compilation ready at /output/${outputFilename}`);
+      return `/output/${outputFilename}`;
+    }
+    throw new Error('Range download produced no output file');
+  } catch (err) {
+    logJob(jobId, `Range download failed (${err instanceof Error ? err.message : err}). Falling back to full-video download...`);
+  }
+
+  // ── Fallback path: full video + parallel clip extraction + concat ──
+  try {
     logJob(jobId, `Downloading full video in up to 1080p HD format...`);
-    
+
     // Download full video once (efficiently and bypassing throttling) at up to 1080p
     let videoDownloaded = false;
     const primaryVideoArgs = [
@@ -36,7 +78,7 @@ export async function mergeClips(
       '-o', fullVideoPath,
       '--no-playlist',
       '--js-runtimes', 'node',
-      url
+      url,
     ];
 
     try {
@@ -56,7 +98,7 @@ export async function mergeClips(
         '-o', fullVideoPath,
         '--no-playlist',
         '--js-runtimes', 'node',
-        url
+        url,
       ];
       await runBinary(binStatus.ytDlp, fallbackVideoArgs);
     }
@@ -68,71 +110,66 @@ export async function mergeClips(
     const fileSizeMB = (fs.statSync(fullVideoPath).size / 1024 / 1024).toFixed(2);
     logJob(jobId, `Source video downloaded successfully (${fileSizeMB} MB). Extracting clips with keyframe-accurate re-encoding...`);
 
-    // Extract segments locally using keyframe-accurate stream copy (NO quality loss)
-    // First pass: fast stream copy at keyframe boundaries
-    // Second pass (optional): re-encode only if precise cuts needed for transitions
-    const EXTRACT_PRECISE = false; // Keyframe stream copy (instant, zero quality loss). Set true only for frame-perfect cuts (slow, re-encodes)
-    
-    for (let index = 0; index < highlights.length; index++) {
-      const highlight = highlights[index];
-      const rawStart = Math.max(0, highlight.start - padding);
-      const rawEnd = highlight.end + padding;
-      const duration = rawEnd - rawStart;
+    // Extract segments in parallel using keyframe-accurate stream copy (NO quality loss)
+    const clipPaths = await mapWithConcurrency(
+      highlights,
+      EXTRACTION_CONCURRENCY,
+      async (highlight, index) => {
+        const rawStart = Math.max(0, highlight.start - padding);
+        const rawEnd = highlight.end + padding;
+        const duration = rawEnd - rawStart;
 
-      const clipFilename = `${jobId}_clip_${index}.mp4`;
-      const clipPath = path.join(TEMP_DIR, clipFilename);
-      localClipFiles.push(clipPath);
+        const clipPath = path.join(TEMP_DIR, `${jobId}_clip_${index}.mp4`);
+        localClipFiles.push(clipPath);
 
-      logJob(jobId, `Clipping segment ${index + 1}/${highlights.length}: "${highlight.title}" (${rawStart.toFixed(3)}s to ${rawEnd.toFixed(3)}s)`);
-      logJob(jobId, `  Extraction mode: ${EXTRACT_PRECISE ? 'Frame-accurate re-encode (libx264 CRF 18)' : 'Keyframe stream copy (instant)'}`);
+        logJob(jobId, `Clipping segment ${index + 1}/${highlights.length}: "${highlight.title}" (${rawStart.toFixed(3)}s to ${rawEnd.toFixed(3)}s)`);
+        logJob(jobId, `  Extraction mode: ${EXTRACT_PRECISE ? 'Frame-accurate re-encode (libx264 CRF 18)' : 'Keyframe stream copy (instant)'}`);
 
-      if (EXTRACT_PRECISE) {
-        // Frame-accurate re-encode (preserves quality with high bitrate)
-        await runBinary(binStatus.ffmpeg, [
-          '-y',
-          '-ss', rawStart.toFixed(3),
-          '-t', duration.toFixed(3),
-          '-i', fullVideoPath,
-          '-c:v', 'libx264',
-          '-crf', '18',
-          '-preset', 'medium',
-          '-c:a', 'aac',
-          '-b:a', '192k',
-          clipPath
-        ]);
-      } else {
-        // Keyframe-accurate stream copy (instant, zero quality loss)
-        // -avoid_negative_ts make_zero fixes timestamp issues for concat
-        await runBinary(binStatus.ffmpeg, [
-          '-y',
-          '-ss', rawStart.toFixed(3),
-          '-t', duration.toFixed(3),
-          '-i', fullVideoPath,
-          '-c', 'copy',
-          '-avoid_negative_ts', 'make_zero',
-          clipPath
-        ]);
+        if (EXTRACT_PRECISE) {
+          // Frame-accurate re-encode (preserves quality with high bitrate)
+          await runBinary(binStatus.ffmpeg, [
+            '-y',
+            '-ss', rawStart.toFixed(3),
+            '-t', duration.toFixed(3),
+            '-i', fullVideoPath,
+            '-c:v', 'libx264',
+            '-crf', '18',
+            '-preset', 'medium',
+            '-c:a', 'aac',
+            '-b:a', '192k',
+            clipPath,
+          ]);
+        } else {
+          // Keyframe-accurate stream copy (instant, zero quality loss)
+          // -avoid_negative_ts make_zero fixes timestamp issues for concat
+          await runBinary(binStatus.ffmpeg, [
+            '-y',
+            '-ss', rawStart.toFixed(3),
+            '-t', duration.toFixed(3),
+            '-i', fullVideoPath,
+            '-c', 'copy',
+            '-avoid_negative_ts', 'make_zero',
+            clipPath,
+          ]);
+        }
+
+        if (!fs.existsSync(clipPath)) {
+          throw new Error(`Failed to extract clip segment ${index + 1}`);
+        }
+        return clipPath;
       }
-
-      if (!fs.existsSync(clipPath)) {
-        throw new Error(`Failed to extract clip segment ${index + 1}`);
-      }
-    }
+    );
 
     logJob(jobId, `All clips successfully cut. Creating concatenation manifest...`);
 
-    // Create FFmpeg concat manifest file
+    // Create FFmpeg concat manifest (ordered by clip sequence)
     manifestPath = path.join(TEMP_DIR, `${jobId}_manifest.txt`);
-    const manifestLines = localClipFiles.map((clipFile) => {
+    const manifestLines = clipPaths.map((clipFile) => {
       const normalizedPath = clipFile.replace(/\\/g, '/');
       return `file '${normalizedPath}'`;
     });
 
     fs.writeFileSync(manifestPath, manifestLines.join('\n'));
-
-    // Merge clips using FFmpeg concat
-    const outputFilename = `${jobId}_highlight.mp4`;
-    const finalOutputPath = path.join(PUBLIC_OUTPUT_DIR, outputFilename);
 
     logJob(jobId, `Stitching all highlight segments together using FFmpeg concat...`);
     await runBinary(binStatus.ffmpeg, [
@@ -141,7 +178,7 @@ export async function mergeClips(
       '-safe', '0',
       '-i', manifestPath,
       '-c', 'copy',
-      finalOutputPath
+      finalOutputPath,
     ]);
 
     if (!fs.existsSync(finalOutputPath)) {
